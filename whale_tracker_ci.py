@@ -115,16 +115,29 @@ BC_OFF = {"until": 0.0}      # Blockchair cool-down (it blocks many datacenter I
 SCAN = {"last": None}        # last block height scanned via mempool.space
 
 
-def _ms_get(path):
-    """GET from mempool.space with gentle retry on rate limits."""
-    for attempt in range(4):
-        r = requests.get(MS + path, headers=UA, timeout=25)
-        if r.status_code == 429:
-            time.sleep(5 * (attempt + 1))
+HOSTS = ["https://mempool.space/api", "https://blockstream.info/api"]   # same (Esplora) API, load is split
+
+
+def _api_get(path, prefer=0):
+    """GET from mempool.space / blockstream.info; switches host on 429/5xx/network errors.
+    Returns the response (a 404 is returned to the caller, not raised)."""
+    last = None
+    for k in range(5):
+        try:
+            r = requests.get(HOSTS[(prefer + k) % 2] + path, headers=UA, timeout=25)
+        except requests.RequestException as e:
+            last = e
+            time.sleep(1)
+            continue
+        if r.status_code == 404:
+            return r
+        if r.status_code == 429 or r.status_code >= 500:
+            last = RuntimeError("HTTP %d from %s" % (r.status_code, HOSTS[(prefer + k) % 2]))
+            time.sleep(2 * k)
             continue
         r.raise_for_status()
         return r
-    raise RuntimeError("mempool.space rate limited")
+    raise last or RuntimeError("all API hosts failed")
 
 
 def _utc_str(epoch):
@@ -136,10 +149,18 @@ def _utc_str(epoch):
 
 def scan_block(height, min_sats):
     """All non-coinbase txs in a block whose total outputs >= min_sats (full tx data included)."""
-    bhash = _ms_get("/api/block-height/%d" % height).text.strip()
-    found, start = [], 0
+    r = _api_get("/block-height/%d" % height)
+    if r.status_code == 404:
+        raise RuntimeError("block %d not found" % height)
+    bhash = r.text.strip()
+    found, start, page = [], 0, 0
     while True:
-        txs = _ms_get("/api/block/%s/txs/%d" % (bhash, start)).json()
+        r = _api_get("/block/%s/txs/%d" % (bhash, start), prefer=page % 2)
+        if r.status_code == 404:          # past the last page (block size is an exact multiple of 25)
+            if start == 0:
+                raise RuntimeError("block %d txs not found" % height)
+            break
+        txs = r.json()
         if not txs:
             break
         for t in txs:
@@ -154,17 +175,30 @@ def scan_block(height, min_sats):
         if len(txs) < 25:
             break
         start += 25
-        time.sleep(0.5)
+        page += 1
+        time.sleep(0.3)
     return found
 
 
+SCAN_FAILS = {}
+
+
 def scan_new_blocks(min_sats):
-    tip = int(_ms_get("/api/blocks/tip/height").text.strip())
+    tip = int(_api_get("/blocks/tip/height").text.strip())
     first = tip - 2 if SCAN["last"] is None else SCAN["last"] + 1     # first run: last 3 blocks
     first = max(first, tip - 5)
     out = []
     for h in range(first, tip + 1):
-        found = scan_block(h, min_sats)
+        try:
+            found = scan_block(h, min_sats)
+        except Exception as e:
+            SCAN_FAILS[h] = SCAN_FAILS.get(h, 0) + 1
+            log("WARN block %d scan failed (%d/3): %s" % (h, SCAN_FAILS[h], str(e)[:80]))
+            if SCAN_FAILS[h] >= 3:
+                log("skipping block %d" % h)
+                SCAN["last"] = h
+                continue
+            break                          # retry this block next poll; keep what we already found
         SCAN["last"] = h
         log("scanned block %d: %d big tx" % (h, len(found)))
         out += found
@@ -198,7 +232,7 @@ def fetch_whales(min_sats, lookback):
     if not ok:
         out += scan_new_blocks(min_sats)                       # confirmed whales
         try:                                                   # newest unconfirmed txs (small sample)
-            for t in _ms_get("/api/mempool/recent").json():
+            for t in _api_get("/mempool/recent").json():
                 if int(t.get("value", 0)) >= min_sats:
                     out.append({"txid": t["txid"], "out_sats": int(t["value"]), "usd": None,
                                 "fee": int(t.get("fee") or 0), "time": None, "status": "mempool", "block": None})
@@ -267,7 +301,7 @@ def side(addr_vals, labels):
 
 def analyze(w, labels):
     """Return dict with net moved BTC (change excluded), from/to labels and flow type."""
-    info = {"net_sats": w["out_sats"], "approx": True, "frm": "unknown", "to": "unknown", "flow": "Wallet to wallet", "signal": "neutral",
+    info = {"net_sats": w["out_sats"], "approx": True, "frm": "unknown", "to": "unknown", "flow": "Wallet to wallet", "signal": "neutral", "internal": False, "labeled": False,
             "inputs": 0, "outputs": 0}
     try:
         tx = w.get("detail") or tx_detail(w["txid"])
@@ -312,6 +346,7 @@ def analyze(w, labels):
     else:
         signal = "neutral"
     info.update(net_sats=sum(moved.values()), approx=False, frm=frm, to=to, flow=flow, signal=signal,
+                internal=consolidation, labeled=(fknown or tknown),
                 inputs=len(tx.get("vin", [])), outputs=len(tx.get("vout", [])))
     return info
 
@@ -406,13 +441,19 @@ def cycle(cfg, labels, seen, lookback, allow_silent):
     if not new:
         return True
     price = btc_price(whales)
-    alerts, now = [], time.time()
+    alerts, now, skipped = [], time.time(), 0
     for w in new:
         info = analyze(w, labels)
+        if info["internal"] and not info["labeled"] and not cfg["include_internal"]:
+            seen[w["txid"]] = now        # unknown wallet re-sending coins to itself: not a real transfer
+            skipped += 1
+            continue
         if info["net_sats"] / 1e8 >= cfg["min_btc"]:
             alerts.append(dict(w, price=price, **info))
         else:
             seen[w["txid"]] = now        # mostly change - ignore
+    if skipped:
+        log("ignored %d self-transfer(s) (same wallet moving its own coins)" % skipped)
     alerts.sort(key=lambda a: -a["net_sats"])
     if alerts:
         inr = btc_inr(price)
@@ -443,7 +484,8 @@ def main():
 
     cfg = {"token": os.environ.get("TELEGRAM_BOT_TOKEN", "").strip(),
            "chat": os.environ.get("TELEGRAM_CHAT_ID", "").strip(),
-           "min_btc": env_float("MIN_BTC", 500), "mega_btc": env_float("MEGA_BTC", 2000)}
+           "min_btc": env_float("MIN_BTC", 500), "mega_btc": env_float("MEGA_BTC", 2000),
+           "include_internal": os.environ.get("INCLUDE_INTERNAL", "false").lower() == "true"}
     lookback = int(env_float("LOOKBACK_MIN", 45))
     loop_min = env_float("LOOP_MINUTES", 0)
     poll = max(10, int(env_float("POLL_SEC", 60)))
