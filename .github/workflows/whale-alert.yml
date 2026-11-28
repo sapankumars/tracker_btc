@@ -1,0 +1,61 @@
+name: BTC whale alerts
+
+# Har session ~5h45m chalta hai (GitHub ka job-limit 6h hai) aur poll karta rehta hai (har 60 sec).
+# Session khatam hote hi khud agla session shuru kar deta hai. Cron sirf backup hai
+# (UTC 00:00/06:00/12:00/18:00 = IST 05:30/11:30/17:30/23:30) agar chain kabhi toot jaye.
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      test:
+        description: "Sirf Telegram test message bhejo (loop nahi)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: whale-alert
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write          # agla session trigger karne ke liye
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests
+      - name: Restore seen-state
+        uses: actions/cache/restore@v4
+        with:
+          path: state
+          key: whale-state-${{ github.run_id }}
+          restore-keys: whale-state-
+      - name: Watch for whales
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          BLOCKCHAIR_KEY: ${{ secrets.BLOCKCHAIR_KEY }}
+          MIN_BTC: "500"
+          MEGA_BTC: "2000"
+          LOOKBACK_MIN: "45"
+          POLL_SEC: "60"
+          LOOP_MINUTES: ${{ inputs.test && '0' || '345' }}
+        run: python whale_tracker_ci.py ${{ inputs.test && '--test' || '' }}
+      - name: Save seen-state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state
+          key: whale-state-${{ github.run_id }}
+      - name: Start next session
+        if: success() && !inputs.test
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run whale-alert.yml --repo "${{ github.repository }}" --ref "${{ github.ref_name }}"
