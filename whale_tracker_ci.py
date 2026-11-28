@@ -111,38 +111,99 @@ def bc_get(path, params):
     return r.json().get("data") or []
 
 
+BC_OFF = {"until": 0.0}      # Blockchair cool-down (it blocks many datacenter IPs with HTTP 430)
+SCAN = {"last": None}        # last block height scanned via mempool.space
+
+
+def _ms_get(path):
+    """GET from mempool.space with gentle retry on rate limits."""
+    for attempt in range(4):
+        r = requests.get(MS + path, headers=UA, timeout=25)
+        if r.status_code == 429:
+            time.sleep(5 * (attempt + 1))
+            continue
+        r.raise_for_status()
+        return r
+    raise RuntimeError("mempool.space rate limited")
+
+
+def _utc_str(epoch):
+    try:
+        return datetime.fromtimestamp(int(epoch), timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return None
+
+
+def scan_block(height, min_sats):
+    """All non-coinbase txs in a block whose total outputs >= min_sats (full tx data included)."""
+    bhash = _ms_get("/api/block-height/%d" % height).text.strip()
+    found, start = [], 0
+    while True:
+        txs = _ms_get("/api/block/%s/txs/%d" % (bhash, start)).json()
+        if not txs:
+            break
+        for t in txs:
+            vin = t.get("vin") or []
+            if vin and vin[0].get("is_coinbase"):
+                continue
+            total = sum(int(o.get("value", 0)) for o in t.get("vout", []))
+            if total >= min_sats:
+                found.append({"txid": t["txid"], "out_sats": total, "usd": None, "fee": int(t.get("fee") or 0),
+                              "time": _utc_str((t.get("status") or {}).get("block_time")),
+                              "status": "confirmed", "block": height, "detail": t})
+        if len(txs) < 25:
+            break
+        start += 25
+        time.sleep(0.5)
+    return found
+
+
+def scan_new_blocks(min_sats):
+    tip = int(_ms_get("/api/blocks/tip/height").text.strip())
+    first = tip - 2 if SCAN["last"] is None else SCAN["last"] + 1     # first run: last 3 blocks
+    first = max(first, tip - 5)
+    out = []
+    for h in range(first, tip + 1):
+        found = scan_block(h, min_sats)
+        SCAN["last"] = h
+        log("scanned block %d: %d big tx" % (h, len(found)))
+        out += found
+    return out
+
+
 def _norm_bc(t, status):
     block = t.get("block_id")
     return {"txid": str(t.get("hash") or t.get("id")), "out_sats": int(t.get("output_total") or 0),
             "usd": t.get("output_total_usd"), "fee": int(t.get("fee") or 0),
-            "time": t.get("time") if status == "confirmed" else None, "status": status, "block": block if isinstance(block, int) and block > 0 else None}
+            "time": t.get("time") if status == "confirmed" else None, "status": status,
+            "block": block if isinstance(block, int) and block > 0 else None}
 
 
 def fetch_whales(min_sats, lookback):
-    """Confirmed (last `lookback` min) + mempool txs with total outputs >= min_sats."""
+    """Blockchair first (fast, if it allows us); otherwise scan new blocks on mempool.space."""
     out, ok = [], False
-    try:
-        rows = bc_get("/transactions", {"q": "time(~PT%dM),output_total(%d..),is_coinbase(false)" % (lookback, min_sats),
-                                        "s": "output_total(desc)", "limit": 100})
-        out += [_norm_bc(t, "confirmed") for t in rows]
-        ok = True
-        log("blockchair confirmed: %d" % len(rows))
-    except Exception as e:
-        log("WARN blockchair confirmed failed: %s" % str(e)[:100])
-    try:
-        rows = bc_get("/mempool/transactions", {"q": "output_total(%d..)" % min_sats,
-                                                "s": "output_total(desc)", "limit": 50})
-        out += [_norm_bc(t, "mempool") for t in rows]
-        ok = True
-        log("blockchair mempool: %d" % len(rows))
-    except Exception as e:
-        log("WARN blockchair mempool failed: %s" % str(e)[:100])
-    if not ok:  # fallback: only the newest mempool txs (weak coverage)
-        log("fallback: mempool.space recent")
-        r = requests.get(MS + "/api/mempool/recent", headers=UA, timeout=20)
-        r.raise_for_status()
-        out = [{"txid": t["txid"], "out_sats": int(t["value"]), "usd": None, "fee": int(t.get("fee") or 0),
-                "time": None, "status": "mempool", "block": None} for t in r.json() if int(t.get("value", 0)) >= min_sats]
+    if time.time() >= BC_OFF["until"]:
+        try:
+            rows = bc_get("/transactions", {"q": "time(~PT%dM),output_total(%d..),is_coinbase(false)" % (lookback, min_sats),
+                                            "s": "output_total(desc)", "limit": 100})
+            out += [_norm_bc(t, "confirmed") for t in rows]
+            rows = bc_get("/mempool/transactions", {"q": "output_total(%d..)" % min_sats,
+                                                    "s": "output_total(desc)", "limit": 50})
+            out += [_norm_bc(t, "mempool") for t in rows]
+            ok = True
+        except Exception as e:
+            BC_OFF["until"] = time.time() + 1800
+            out = []
+            log("WARN blockchair unavailable (%s) - using mempool.space block scan for 30 min" % str(e)[:60])
+    if not ok:
+        out += scan_new_blocks(min_sats)                       # confirmed whales
+        try:                                                   # newest unconfirmed txs (small sample)
+            for t in _ms_get("/api/mempool/recent").json():
+                if int(t.get("value", 0)) >= min_sats:
+                    out.append({"txid": t["txid"], "out_sats": int(t["value"]), "usd": None,
+                                "fee": int(t.get("fee") or 0), "time": None, "status": "mempool", "block": None})
+        except Exception as e:
+            log("WARN mempool recent failed: %s" % str(e)[:60])
     seen, uniq = set(), []
     for w in sorted(out, key=lambda x: (x["status"] != "confirmed", -x["out_sats"])):
         if w["txid"] not in seen:
@@ -209,7 +270,7 @@ def analyze(w, labels):
     info = {"net_sats": w["out_sats"], "approx": True, "frm": "unknown", "to": "unknown", "flow": "Wallet to wallet", "signal": "neutral",
             "inputs": 0, "outputs": 0}
     try:
-        tx = tx_detail(w["txid"])
+        tx = w.get("detail") or tx_detail(w["txid"])
     except Exception as e:
         log("WARN tx detail failed %s: %s" % (w["txid"][:10], str(e)[:60]))
         return info
