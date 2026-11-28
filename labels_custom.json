@@ -1,0 +1,8 @@
+{
+  "_help": "Yahan apne known BTC addresses daalo (Wintermute, BlackRock wagairah). Public dataset mein ye nahi hain. Har entity ki 'addresses' list mein address strings daalo. Ye file public dataset ko override karti hai.",
+  "entities": [
+    {"name": "Wintermute", "category": "market maker", "addresses": []},
+    {"name": "BlackRock (IBIT)", "category": "etf custody", "addresses": []},
+    {"name": "Coinbase Prime", "category": "exchange", "addresses": []}
+  ]
+}
