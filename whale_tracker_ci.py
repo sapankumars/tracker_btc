@@ -153,7 +153,7 @@ def scan_block(height, min_sats):
     if r.status_code == 404:
         raise RuntimeError("block %d not found" % height)
     bhash = r.text.strip()
-    found, start, page = [], 0, 0
+    found, start, page, blk_time = [], 0, 0, None
     while True:
         r = _api_get("/block/%s/txs/%d" % (bhash, start), prefer=page % 2)
         if r.status_code == 404:          # past the last page (block size is an exact multiple of 25)
@@ -163,6 +163,8 @@ def scan_block(height, min_sats):
         txs = r.json()
         if not txs:
             break
+        if blk_time is None:
+            blk_time = (txs[0].get("status") or {}).get("block_time")
         for t in txs:
             vin = t.get("vin") or []
             if vin and vin[0].get("is_coinbase"):
@@ -177,7 +179,7 @@ def scan_block(height, min_sats):
         start += 25
         page += 1
         time.sleep(0.3)
-    return found
+    return found, blk_time
 
 
 SCAN_FAILS = {}
@@ -189,8 +191,9 @@ def scan_new_blocks(min_sats):
     first = max(first, tip - 5)
     out = []
     for h in range(first, tip + 1):
+        t0 = time.time()
         try:
-            found = scan_block(h, min_sats)
+            found, blk_time = scan_block(h, min_sats)
         except Exception as e:
             SCAN_FAILS[h] = SCAN_FAILS.get(h, 0) + 1
             log("WARN block %d scan failed (%d/3): %s" % (h, SCAN_FAILS[h], str(e)[:80]))
@@ -200,7 +203,8 @@ def scan_new_blocks(min_sats):
                 continue
             break                          # retry this block next poll; keep what we already found
         SCAN["last"] = h
-        log("scanned block %d: %d big tx" % (h, len(found)))
+        age = " | block age %d min" % ((time.time() - int(blk_time)) / 60) if blk_time else ""
+        log("scanned block %d: %d big tx (scan took %ds%s)" % (h, len(found), time.time() - t0, age))
         out += found
     return out
 
@@ -301,7 +305,7 @@ def side(addr_vals, labels):
 
 def analyze(w, labels):
     """Return dict with net moved BTC (change excluded), from/to labels and flow type."""
-    info = {"net_sats": w["out_sats"], "approx": True, "frm": "unknown", "to": "unknown", "flow": "Wallet to wallet", "signal": "neutral", "internal": False, "labeled": False,
+    info = {"net_sats": w["out_sats"], "approx": True, "frm": "unknown", "to": "unknown", "flow": "Wallet to wallet", "signal": "neutral", "internal": False, "labeled": False, "same_entity": False,
             "inputs": 0, "outputs": 0}
     try:
         tx = w.get("detail") or tx_detail(w["txid"])
@@ -322,9 +326,16 @@ def analyze(w, labels):
     consolidation = not moved
     if consolidation:
         moved = outs
+    elif len(outs) == 2 and not (set(outs) & set(ins)):
+        # payment + change sent to a fresh address: count only the main output
+        vals = sorted(outs.values(), reverse=True)
+        if vals[1] <= 0.25 * vals[0]:
+            top = max(outs, key=outs.get)
+            moved = {top: outs[top]}
     frm, fcat, fknown = side(ins, labels)
     to, tcat, tknown = side(moved, labels)
     f_ex, t_ex = "exchange" in " ".join(fcat), "exchange" in " ".join(tcat)
+    same_entity = fknown and tknown and frm == to
     if consolidation:
         flow = "Internal move / consolidation"
     elif fknown and tknown:
@@ -346,7 +357,7 @@ def analyze(w, labels):
     else:
         signal = "neutral"
     info.update(net_sats=sum(moved.values()), approx=False, frm=frm, to=to, flow=flow, signal=signal,
-                internal=consolidation, labeled=(fknown or tknown),
+                internal=consolidation, labeled=(fknown or tknown), same_entity=same_entity,
                 inputs=len(tx.get("vin", [])), outputs=len(tx.get("vout", [])))
     return info
 
@@ -444,7 +455,7 @@ def cycle(cfg, labels, seen, lookback, allow_silent):
     alerts, now, skipped = [], time.time(), 0
     for w in new:
         info = analyze(w, labels)
-        if info["internal"] and not info["labeled"] and not cfg["include_internal"]:
+        if (info["same_entity"] or (info["internal"] and not info["labeled"])) and not cfg["include_internal"]:
             seen[w["txid"]] = now        # unknown wallet re-sending coins to itself: not a real transfer
             skipped += 1
             continue
@@ -453,7 +464,7 @@ def cycle(cfg, labels, seen, lookback, allow_silent):
         else:
             seen[w["txid"]] = now        # mostly change - ignore
     if skipped:
-        log("ignored %d self-transfer(s) (same wallet moving its own coins)" % skipped)
+        log("ignored %d internal move(s) (same wallet/exchange moving its own coins)" % skipped)
     alerts.sort(key=lambda a: -a["net_sats"])
     if alerts:
         inr = btc_inr(price)
