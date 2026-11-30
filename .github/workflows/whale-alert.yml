@@ -31,6 +31,10 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install requests
+      - name: Learn exchange labels (learn_list.txt)
+        if: ${{ !inputs.test }}
+        continue-on-error: true
+        run: python learn_labels.py
       - name: Restore seen-state
         uses: actions/cache/restore@v4
         with:
