@@ -393,6 +393,13 @@ def fmt_alert(a, mega_btc):
              "📤 From: %s" % e(a["frm"]), "📥 To: %s" % e(a["to"]), "🔀 %s" % e(a["flow"]),
              "⛓ %s" % e(status), "🕐 %s" % ist_time(a.get("time")), "💸 Fee: %s sat" % format(a["fee"], ","),
              '🔗 <a href="%s/tx/%s">%s...%s</a>' % (MS, a["txid"], a["txid"][:6], a["txid"][-4:])]
+    live = ""
+    if a.get("price"):
+        live = "$%s" % format(a["price"], ",.0f")
+    if a.get("price_inr"):
+        live += (" · " if live else "") + fmt_inr(a["price_inr"])
+    if live:
+        lines.insert(4, "📈 BTC live price: %s" % e(live))
     return "\n".join(lines)
 
 
