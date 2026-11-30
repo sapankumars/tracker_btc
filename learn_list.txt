@@ -1,0 +1,10 @@
+# txid, Entity name, to|from        (to = entity received, from = entity sent)
+# Ye WhaleBot ke 29-30 Nov ke alerts hain; jo naam unhone bataya wahi likha hai.
+5e9db760ce4728a909be564e53b2d0910fcd970a8021f0e2a9a26904b7258775, Coinbase, to
+05e0bce5d95cd40852666ee84a9ff45bc7bd8ea1c875b391e089eb8794babd81, Coinbase, from
+4c1469bc6f8b75c14bdb19363e646f2c031cff7d0869c5da381a051c4e0dc18e, Kraken, to
+82d4a709fee2526dfa2d72922fe52342426b17cf67f31ed89ad4e00c66a22300, Kraken, to
+d8ab42d33635be22e8facb44061592b7981f0bb46d72bdc3c8af3c969f3fe27c, Coinbase Institutional, to
+1ab164075474eaacda9b7bfc6366ab5774840d3e771c4f84bb1217ee36b4dfa3, Coinbase Institutional, from
+0bff8c77be8e32432e76218a96a9d9678172c0702322226dda29547fd3c93c6b, Bitfinex, to
+f308d6e2abffba7ad94c203f78c43d1a2668259af822940a762bb4d0fc3aac35, Bitfinex, to
