@@ -12,6 +12,10 @@ on:
         description: "Sirf Telegram test message bhejo (loop nahi)"
         type: boolean
         default: false
+      reports:
+        description: "ETF flow + order-flow report abhi bhejo (loop nahi)"
+        type: boolean
+        default: false
 
 concurrency:
   group: whale-alert
@@ -32,7 +36,7 @@ jobs:
           python-version: "3.12"
       - run: pip install requests
       - name: Learn exchange labels (learn_list.txt)
-        if: ${{ !inputs.test }}
+        if: ${{ !inputs.test && !inputs.reports }}
         continue-on-error: true
         run: python learn_labels.py
       - name: Restore seen-state
@@ -46,12 +50,12 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           BLOCKCHAIR_KEY: ${{ secrets.BLOCKCHAIR_KEY }}
-          MIN_BTC: "500"
+          MIN_BTC: "1500"
           MEGA_BTC: "2000"
           LOOKBACK_MIN: "45"
           POLL_SEC: "60"
-          LOOP_MINUTES: ${{ inputs.test && '0' || '345' }}
-        run: python whale_tracker_ci.py ${{ inputs.test && '--test' || '' }}
+          LOOP_MINUTES: ${{ (inputs.test || inputs.reports) && '0' || '345' }}
+        run: python whale_tracker_ci.py ${{ inputs.test && '--test' || (inputs.reports && '--reports' || '') }}
       - name: Save seen-state
         if: always()
         uses: actions/cache/save@v4
@@ -59,7 +63,7 @@ jobs:
           path: state
           key: whale-state-${{ github.run_id }}
       - name: Start next session
-        if: success() && !inputs.test
+        if: success() && !inputs.test && !inputs.reports
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run whale-alert.yml --repo "${{ github.repository }}" --ref "${{ github.ref_name }}"
