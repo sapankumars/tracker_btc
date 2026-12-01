@@ -7,7 +7,7 @@ labels who is behind them (free open datasets + labels_custom.json), and sends
 a Telegram alert. Seen txids are kept in state/seen.json (restored via Actions cache).
 
 Env:  TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID           (GitHub Secrets)
-      MIN_BTC=500  MEGA_BTC=2000  LOOKBACK_MIN=45  FIRST_RUN_SILENT=true
+      MIN_BTC=1500  MEGA_BTC=2000  LOOKBACK_MIN=45  FIRST_RUN_SILENT=true
       LOOP_MINUTES=0 (one-shot) or e.g. 345 (poll continuously)   POLL_SEC=60
       BLOCKCHAIR_KEY (optional)
 All times in alerts are IST (UTC+5:30); INR values use CoinDCX BTCINR (fallback: USD/INR rate).
@@ -444,6 +444,259 @@ def save_seen(seen):
     SEEN_FILE.write_text(json.dumps(seen), encoding="utf-8")
 
 
+# ───────────────────────── REPORTS: ETF flows (A) + order-flow (B) ─────────────────────────
+RS_FILE = STATE_DIR / "reports.json"
+ETF_URL = "https://www.tftc.io/bitcoin-etf-flows/latest.json"    # free open JSON (CC BY 4.0), SoSoValue + Farside data
+ETF_NAMES = {"IBIT": "BlackRock IBIT", "FBTC": "Fidelity FBTC", "GBTC": "Grayscale GBTC", "BTC": "Grayscale BTC Mini",
+             "BITB": "Bitwise BITB", "ARKB": "ARK ARKB", "MSBT": "Morgan Stanley MSBT", "HODL": "VanEck HODL",
+             "EZBC": "Franklin EZBC", "BRRR": "CoinShares BRRR", "BTCO": "Invesco BTCO", "BTCW": "WisdomTree BTCW",
+             "DEFI": "Hashdex DEFI"}
+
+
+def load_rs():
+    try:
+        return json.loads(RS_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def save_rs(rs):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    RS_FILE.write_text(json.dumps(rs), encoding="utf-8")
+
+
+def usd_short(x, sign=True):
+    a = abs(x)
+    body = "$%s" % (format(a / 1e9, ",.2f") + "B" if a >= 1e9 else format(a / 1e6, ",.1f") + "M")
+    if not sign:
+        return body
+    return ("+" if x > 0 else "-" if x < 0 else "") + body
+
+
+def etf_message(j):
+    ss = j["latestSession"]
+    net = float(ss["netFlowUsd"])
+    per = {k: float(v) for k, v in (ss.get("perEtfUsd") or {}).items()}
+    px = ss.get("btcCloseUsd")
+    try:
+        day = datetime.strptime(ss["date"], "%Y-%m-%d").strftime("%d %b %Y")
+    except Exception:
+        day = str(ss.get("date"))
+    if net >= 50e6:
+        head = "🟢 <b>BULLISH · BUY signal</b> (ETFs buying)"
+    elif net <= -50e6:
+        head = "🔴 <b>BEARISH · SELL signal</b> (ETFs selling)"
+    else:
+        head = "⚪ <b>NEUTRAL</b> · small net flow"
+    btc_eq = lambda usd: " (≈ %s BTC)" % format(usd / px, "+,.0f") if px else ""
+    lines = ["📊 <b>Bitcoin ETF flows · US session %s</b>" % day, head, "",
+             "💰 Net: <b>%s</b>%s" % (usd_short(net), btc_eq(net))]
+    if "IBIT" in per:
+        lines.append("🏦 <b>BlackRock IBIT: %s</b>%s" % (usd_short(per["IBIT"]), btc_eq(per["IBIT"])))
+    others = sorted(((k, v) for k, v in per.items() if k != "IBIT" and abs(v) >= 0.05e6), key=lambda kv: -abs(kv[1]))
+    for k, v in others:
+        lines.append("• %s: %s" % (ETF_NAMES.get(k, k), usd_short(v)))
+    rec = j.get("recentSessions") or []
+    if rec:
+        tot = sum(float(x["netFlowUsd"]) for x in rec)
+        lines += ["", "📉 Last %d sessions: %s" % (len(rec), ", ".join(usd_short(float(x["netFlowUsd"])) for x in rec)),
+                  "   Total: <b>%s</b>" % usd_short(tot)]
+    if px:
+        lines.append("📈 BTC close: $%s" % format(px, ",.0f"))
+    if ss.get("totalNetAssetsUsd"):
+        lines.append("💼 ETF holdings: %s" % usd_short(float(ss["totalNetAssetsUsd"]), sign=False))
+    lines += ["🕐 %s" % ist_time(), "<i>Data: TFTC (SoSoValue / Farside). Daily, after US close.</i>"]
+    return "\n".join(lines)
+
+
+def _iso_ts(x):
+    return datetime.fromisoformat(x.replace("Z", "+00:00")).timestamp()
+
+
+def coinbase_trades_since(cutoff, max_pages=250):
+    """Coinbase BTC-USD trades newer than cutoff. side = MAKER side, so taker = opposite."""
+    out, after, pages, oldest = [], None, 0, time.time()
+    while pages < max_pages:
+        params = {"limit": 1000}
+        if after:
+            params["after"] = after
+        r = requests.get("https://api.exchange.coinbase.com/products/BTC-USD/trades", params=params,
+                         headers=UA, timeout=20)
+        if r.status_code == 429:
+            time.sleep(2)
+            continue
+        r.raise_for_status()
+        rows = r.json()
+        if not rows:
+            break
+        for t in rows:
+            ts = _iso_ts(t["time"])
+            oldest = min(oldest, ts)
+            if ts >= cutoff:
+                out.append((ts, float(t["price"]), float(t["size"]), "buy" if t["side"] == "sell" else "sell"))
+        after = rows[-1]["trade_id"]
+        pages += 1
+        if oldest < cutoff:
+            break
+        time.sleep(0.15)
+    return out, oldest
+
+
+def kraken_trades_since(cutoff, max_pages=60):
+    """Kraken XBT/USD trades since cutoff; b = taker buy, s = taker sell."""
+    out, since, pages = [], int(cutoff * 1e9), 0
+    while pages < max_pages:
+        r = requests.get("https://api.kraken.com/0/public/Trades",
+                         params={"pair": "XBTUSD", "since": since, "count": 1000}, headers=UA, timeout=25)
+        r.raise_for_status()
+        j = r.json()
+        if j.get("error"):
+            raise RuntimeError(str(j["error"])[:80])
+        res = j["result"]
+        key = [k for k in res if k != "last"][0]
+        rows = res[key]
+        for x in rows:
+            out.append((float(x[2]), float(x[0]), float(x[1]), "buy" if x[3] == "b" else "sell"))
+        pages += 1
+        if len(rows) < 1000:
+            break
+        since = res["last"]
+        time.sleep(1.1)           # Kraken public rate limit
+    return out
+
+
+def flow_stats(trades, big_btc):
+    buy = sum(t[2] for t in trades if t[3] == "buy")
+    sell = sum(t[2] for t in trades if t[3] == "sell")
+    bb = [t for t in trades if t[3] == "buy" and t[2] >= big_btc]
+    bs = [t for t in trades if t[3] == "sell" and t[2] >= big_btc]
+    usd_net = sum(t[1] * t[2] * (1 if t[3] == "buy" else -1) for t in trades)
+    ordered = sorted(trades, key=lambda t: t[0])
+    return {"buy": buy, "sell": sell, "net": buy - sell, "usd_net": usd_net, "n_bb": len(bb), "n_bs": len(bs),
+            "big_net": sum(t[2] for t in bb) - sum(t[2] for t in bs),
+            "first": ordered[0][1] if ordered else None, "last": ordered[-1][1] if ordered else None}
+
+
+def coinbase_premium():
+    cb = float(requests.get("https://api.exchange.coinbase.com/products/BTC-USD/ticker", headers=UA, timeout=15).json()["price"])
+    refs = [("Binance", "https://api.binance.com/api/v3/ticker/price", {"symbol": "BTCUSDT"}, lambda j: float(j["price"])),
+            ("Binance", "https://data-api.binance.vision/api/v3/ticker/price", {"symbol": "BTCUSDT"}, lambda j: float(j["price"])),
+            ("Kraken USDT", "https://api.kraken.com/0/public/Ticker", {"pair": "XBTUSDT"},
+             lambda j: float(list(j["result"].values())[0]["c"][0]))]
+    for name, url, params, get in refs:
+        try:
+            r = requests.get(url, params=params, headers=UA, timeout=15)
+            r.raise_for_status()
+            ref = get(r.json())
+            return cb - ref, (cb - ref) / ref * 100, name
+        except Exception:
+            continue
+    return None
+
+
+def flow_message(hours, big_btc):
+    cutoff = time.time() - hours * 3600
+    lines, tot_buy, tot_sell, first, last = [], 0.0, 0.0, None, None
+    cb_note = ""
+    try:
+        trades, oldest = coinbase_trades_since(cutoff)
+        st = flow_stats(trades, big_btc)
+        if oldest > cutoff + 600:
+            cb_note = " (only last %.1fh covered)" % ((time.time() - oldest) / 3600)
+        lines.append("🇺🇸 <b>Coinbase</b> (US institutions)%s" % cb_note)
+        lines.append("  Buy %s · Sell %s BTC" % (format(st["buy"], ",.0f"), format(st["sell"], ",.0f")))
+        lines.append("  Net <b>%s BTC</b> (≈ %s)" % (format(st["net"], "+,.0f"), usd_short(st["usd_net"])))
+        lines.append("  Big trades ≥%g BTC: %d buys / %d sells → net %s BTC"
+                     % (big_btc, st["n_bb"], st["n_bs"], format(st["big_net"], "+,.0f")))
+        tot_buy += st["buy"]
+        tot_sell += st["sell"]
+        first, last = st["first"], st["last"]
+    except Exception as e:
+        log("WARN coinbase trades failed: %s" % str(e)[:80])
+        lines.append("🇺🇸 Coinbase: data unavailable")
+    try:
+        kt = kraken_trades_since(cutoff)
+        st = flow_stats(kt, big_btc)
+        lines.append("🌐 <b>Kraken</b>")
+        lines.append("  Buy %s · Sell %s BTC" % (format(st["buy"], ",.0f"), format(st["sell"], ",.0f")))
+        lines.append("  Net <b>%s BTC</b> (≈ %s)" % (format(st["net"], "+,.0f"), usd_short(st["usd_net"])))
+        lines.append("  Big trades ≥%g BTC: %d buys / %d sells → net %s BTC"
+                     % (big_btc, st["n_bb"], st["n_bs"], format(st["big_net"], "+,.0f")))
+        tot_buy += st["buy"]
+        tot_sell += st["sell"]
+        first = first or st["first"]
+        last = last or st["last"]
+    except Exception as e:
+        log("WARN kraken trades failed: %s" % str(e)[:80])
+        lines.append("🌐 Kraken: data unavailable")
+    if tot_buy + tot_sell <= 0:
+        return None
+    share = tot_buy / (tot_buy + tot_sell) * 100
+    if share >= 55:
+        head = "🟢 <b>BULLISH · BUY signal</b> (buyers aggressive)"
+    elif share <= 45:
+        head = "🔴 <b>BEARISH · SELL signal</b> (sellers aggressive)"
+    else:
+        head = "⚪ <b>NEUTRAL</b> · balanced"
+    out = ["📊 <b>BTC order-flow · last %gh</b>" % hours, head,
+           "Buy share: <b>%.0f%%</b> (%s BTC bought vs %s sold)" % (share, format(tot_buy, ",.0f"), format(tot_sell, ",.0f")), ""] + lines
+    try:
+        prem = coinbase_premium()
+        if prem:
+            out.append("")
+            out.append("💱 Coinbase premium: %s (%s%%) vs %s" % (format(prem[0], "+,.0f") + " $", format(prem[1], "+.3f"), prem[2]))
+    except Exception:
+        pass
+    if first and last:
+        out.append("📈 Price: $%s → $%s (%s%%)" % (format(first, ",.0f"), format(last, ",.0f"), format((last - first) / first * 100, "+.2f")))
+    out += ["🕐 %s" % ist_time(), "<i>Taker flow = who hit the order book. Anonymous - no names.</i>"]
+    return "\n".join(out)
+
+
+def maybe_reports(cfg, rs, force=False):
+    """A: ETF report when a new US session appears. B: order-flow every 6h (IST 00/06/12/18)."""
+    if os.environ.get("REPORTS", "true").lower() == "false":
+        return
+    token, chat, now = cfg["token"], cfg["chat"], time.time()
+
+    def deliver(text):
+        if token and chat:
+            ok, err = tg_send(token, chat, text)
+            if not ok:
+                log("ERROR telegram report: %s" % err)
+            return ok
+        print(text, "\n")
+        return True
+
+    if force or now - rs.get("etf_checked", 0) >= 1200:
+        rs["etf_checked"] = now
+        try:
+            j = requests.get(ETF_URL, headers=UA, timeout=25)
+            j.raise_for_status()
+            j = j.json()
+            d = j["latestSession"]["date"]
+            if force or d != rs.get("etf_date"):
+                if deliver(etf_message(j)):
+                    rs["etf_date"] = d
+                    log("ETF report sent (session %s)" % d)
+        except Exception as e:
+            log("WARN ETF report failed: %s" % str(e)[:100])
+        save_rs(rs)
+
+    dt = datetime.now(IST)
+    slot = "%s-%02d" % (dt.strftime("%Y-%m-%d"), dt.hour // 6 * 6)
+    if force or (slot != rs.get("flow_slot") and now - rs.get("flow_try", 0) >= 900):
+        rs["flow_try"] = now
+        try:
+            msg = flow_message(6, env_float("FLOW_BIG_BTC", 10))
+            if msg and deliver(msg):
+                rs["flow_slot"] = slot
+                log("order-flow report sent (slot %s)" % slot)
+        except Exception as e:
+            log("WARN order-flow report failed: %s" % str(e)[:100])
+        save_rs(rs)
+
+
 # ───────────────────────── main ─────────────────────────
 def cycle(cfg, labels, seen, lookback, allow_silent):
     """One scan. Returns True if data could be fetched."""
@@ -497,12 +750,13 @@ def cycle(cfg, labels, seen, lookback, allow_silent):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--test", action="store_true", help="send a Telegram test message and exit")
+    ap.add_argument("--reports", action="store_true", help="send the ETF + order-flow reports now and exit")
     args = ap.parse_args()
     STATE_DIR.mkdir(parents=True, exist_ok=True)
 
     cfg = {"token": os.environ.get("TELEGRAM_BOT_TOKEN", "").strip(),
            "chat": os.environ.get("TELEGRAM_CHAT_ID", "").strip(),
-           "min_btc": env_float("MIN_BTC", 500), "mega_btc": env_float("MEGA_BTC", 2000),
+           "min_btc": env_float("MIN_BTC", 1500), "mega_btc": env_float("MEGA_BTC", 2000),
            "include_internal": os.environ.get("INCLUDE_INTERNAL", "false").lower() == "true"}
     lookback = int(env_float("LOOKBACK_MIN", 45))
     loop_min = env_float("LOOP_MINUTES", 0)
@@ -519,7 +773,13 @@ def main():
         log("test message sent" if ok else "ERROR telegram: %s" % err)
         return 0 if ok else 1
 
+    if args.reports:
+        rs = load_rs()
+        maybe_reports(cfg, rs, force=True)
+        return 0
+
     seen, had_state = load_seen()
+    rs = load_rs()
     labels = load_labels()
     end = time.time() + loop_min * 60
     log("start: min %s BTC, mode %s" % (format(cfg["min_btc"], ",.0f"),
@@ -535,6 +795,10 @@ def main():
             ok = False
         ok_cycles += 1 if ok else 0
         first = False
+        try:
+            maybe_reports(cfg, rs)
+        except Exception as e:
+            log("WARN reports error: %s" % str(e)[:100])
         if loop_min <= 0 or time.time() + poll >= end:
             break
         time.sleep(poll)
