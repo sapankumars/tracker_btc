@@ -594,43 +594,93 @@ def coinbase_premium():
     return None
 
 
+def binance_flow(hours):
+    """Binance BTCUSDT taker buy/sell over the full window from 1-minute candles (one request)."""
+    n = min(int(hours * 60), 1000)
+    last_err = None
+    for host in ("https://api.binance.com", "https://data-api.binance.vision"):
+        try:
+            r = requests.get(host + "/api/v3/klines", params={"symbol": "BTCUSDT", "interval": "1m", "limit": n},
+                             headers=UA, timeout=20)
+            r.raise_for_status()
+            rows = r.json()
+            vol = sum(float(k[5]) for k in rows)
+            buy = sum(float(k[9]) for k in rows)
+            q_vol = sum(float(k[7]) for k in rows)
+            q_buy = sum(float(k[10]) for k in rows)
+            return {"buy": buy, "sell": vol - buy, "net": 2 * buy - vol, "usd_net": 2 * q_buy - q_vol,
+                    "first": float(rows[0][1]), "last": float(rows[-1][4]), "minutes": len(rows)}
+        except Exception as e:
+            last_err = e
+    raise last_err
+
+
+def _venue_lines(icon, name, st, big_btc, note=""):
+    ls = ["%s <b>%s</b>%s" % (icon, name, note),
+          "  Buy %s · Sell %s BTC" % (format(st["buy"], ",.0f"), format(st["sell"], ",.0f")),
+          "  Net <b>%s BTC</b> (≈ %s)" % (format(st["net"], "+,.0f"), usd_short(st["usd_net"]))]
+    if "n_bb" in st:
+        ls.append("  Big trades ≥%g BTC: %d buys / %d sells → net %s BTC"
+                  % (big_btc, st["n_bb"], st["n_bs"], format(st["big_net"], "+,.0f")))
+    return ls
+
+
 def flow_message(hours, big_btc):
-    cutoff = time.time() - hours * 3600
-    lines, tot_buy, tot_sell, first, last = [], 0.0, 0.0, None, None
-    cb_note = ""
-    try:
+    """Verdict uses only venues that cover the FULL window; partial venues are shown but not counted."""
+    now = time.time()
+    cutoff = now - hours * 3600
+    lines, counted, partial_names = [], [], []
+    first = last = None
+
+    try:                                                   # Binance (full window, one request)
+        st = binance_flow(hours)
+        lines += _venue_lines("🟡", "Binance", st, big_btc)
+        counted.append(("Binance", st))
+        first, last = st["first"], st["last"]
+    except Exception as e:
+        log("WARN binance klines failed: %s" % str(e)[:80])
+        lines.append("🟡 Binance: data unavailable")
+
+    try:                                                   # Coinbase (paged trades, often only a short window)
         trades, oldest = coinbase_trades_since(cutoff)
         st = flow_stats(trades, big_btc)
-        if oldest > cutoff + 600:
-            cb_note = " (only last %.1fh covered)" % ((time.time() - oldest) / 3600)
-        lines.append("🇺🇸 <b>Coinbase</b> (US institutions)%s" % cb_note)
-        lines.append("  Buy %s · Sell %s BTC" % (format(st["buy"], ",.0f"), format(st["sell"], ",.0f")))
-        lines.append("  Net <b>%s BTC</b> (≈ %s)" % (format(st["net"], "+,.0f"), usd_short(st["usd_net"])))
-        lines.append("  Big trades ≥%g BTC: %d buys / %d sells → net %s BTC"
-                     % (big_btc, st["n_bb"], st["n_bs"], format(st["big_net"], "+,.0f")))
-        tot_buy += st["buy"]
-        tot_sell += st["sell"]
-        first, last = st["first"], st["last"]
+        covered = (now - oldest) / 3600
+        full = oldest <= cutoff + 600
+        log("coinbase: %d trades, covered %.1fh of %gh" % (len(trades), min(covered, hours), hours))
+        lines += _venue_lines("🇺🇸", "Coinbase (US institutions)", st, big_btc,
+                              "" if full else " — only last %.1fh, not in verdict" % covered)
+        if full:
+            counted.append(("Coinbase", st))
+        else:
+            partial_names.append("Coinbase")
+        if first is None:
+            first, last = st["first"], st["last"]
     except Exception as e:
         log("WARN coinbase trades failed: %s" % str(e)[:80])
         lines.append("🇺🇸 Coinbase: data unavailable")
-    try:
+
+    try:                                                   # Kraken (paged trades)
         kt = kraken_trades_since(cutoff)
         st = flow_stats(kt, big_btc)
-        lines.append("🌐 <b>Kraken</b>")
-        lines.append("  Buy %s · Sell %s BTC" % (format(st["buy"], ",.0f"), format(st["sell"], ",.0f")))
-        lines.append("  Net <b>%s BTC</b> (≈ %s)" % (format(st["net"], "+,.0f"), usd_short(st["usd_net"])))
-        lines.append("  Big trades ≥%g BTC: %d buys / %d sells → net %s BTC"
-                     % (big_btc, st["n_bb"], st["n_bs"], format(st["big_net"], "+,.0f")))
-        tot_buy += st["buy"]
-        tot_sell += st["sell"]
-        first = first or st["first"]
-        last = last or st["last"]
+        last_ts = max((t[0] for t in kt), default=0)
+        full = bool(kt) and now - last_ts <= 900
+        log("kraken: %d trades, %s" % (len(kt), "full window" if full else "partial"))
+        lines += _venue_lines("🌐", "Kraken", st, big_btc,
+                              "" if full else " — partial data, not in verdict")
+        if full:
+            counted.append(("Kraken", st))
+        else:
+            partial_names.append("Kraken")
+        if first is None:
+            first, last = st["first"], st["last"]
     except Exception as e:
         log("WARN kraken trades failed: %s" % str(e)[:80])
         lines.append("🌐 Kraken: data unavailable")
-    if tot_buy + tot_sell <= 0:
+
+    if not counted:
         return None
+    tot_buy = sum(st["buy"] for _, st in counted)
+    tot_sell = sum(st["sell"] for _, st in counted)
     share = tot_buy / (tot_buy + tot_sell) * 100
     if share >= 55:
         head = "🟢 <b>BULLISH · BUY signal</b> (buyers aggressive)"
@@ -639,12 +689,12 @@ def flow_message(hours, big_btc):
     else:
         head = "⚪ <b>NEUTRAL</b> · balanced"
     out = ["📊 <b>BTC order-flow · last %gh</b>" % hours, head,
-           "Buy share: <b>%.0f%%</b> (%s BTC bought vs %s sold)" % (share, format(tot_buy, ",.0f"), format(tot_sell, ",.0f")), ""] + lines
+           "Buy share: <b>%.0f%%</b> (%s BTC bought vs %s sold)" % (share, format(tot_buy, ",.0f"), format(tot_sell, ",.0f")),
+           "<i>Verdict from: %s (full %gh)</i>" % (" + ".join(n for n, _ in counted), hours), ""] + lines
     try:
         prem = coinbase_premium()
         if prem:
-            out.append("")
-            out.append("💱 Coinbase premium: %s (%s%%) vs %s" % (format(prem[0], "+,.0f") + " $", format(prem[1], "+.3f"), prem[2]))
+            out += ["", "💱 Coinbase premium: %s (%s%%) vs %s" % (format(prem[0], "+,.0f") + " $", format(prem[1], "+.3f"), prem[2])]
     except Exception:
         pass
     if first and last:
