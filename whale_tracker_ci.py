@@ -16,10 +16,15 @@ import argparse
 import gzip
 import html
 import json
+import math
 import os
+import re
 import sys
+import threading
 import time
+import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 import requests
@@ -747,6 +752,788 @@ def maybe_reports(cfg, rs, force=False):
         save_rs(rs)
 
 
+# ───────────────────────── OPTION CHAIN (Delta Exchange India): support / resistance ─────────────────────────
+DELTA_API = "https://api.india.delta.exchange/v2"
+OPT_BASE_FILE = STATE_DIR / "opt_baseline.json"
+DELTA_EXPIRY_HOUR_UTC = 12            # Delta options expire ~12:00 UTC (5:30 PM IST); same estimate as btc_option_chain.py
+
+
+def _fnum(x, default=0.0):
+    try:
+        v = float(x)
+        return v if v == v else default
+    except (TypeError, ValueError):
+        return default
+
+
+def fetch_delta_options():
+    """All BTC call/put tickers in one public call (same as btc_option_chain.py). -> (records, spot)."""
+    r = requests.get(DELTA_API + "/tickers", params={"contract_types": "call_options,put_options",
+                                                     "underlying_asset_symbols": "BTC"}, headers=UA, timeout=25)
+    r.raise_for_status()
+    size = env_float("OPT_CONTRACT_SIZE", 0.001)         # BTC per contract (verify once against the Delta app)
+    recs, spots = [], []
+    for t in r.json().get("result") or []:
+        parts = str(t.get("symbol", "")).split("-")
+        if len(parts) != 4 or parts[0] not in ("C", "P") or parts[1] != "BTC":
+            continue
+        try:
+            exp = datetime.strptime(parts[3], "%d%m%y").date()
+            strike = float(parts[2])
+        except ValueError:
+            continue
+        q = t.get("quotes") or {}
+        iv = _fnum(q.get("mark_iv") or t.get("mark_vol"))
+        if 0 < iv <= 5:
+            iv *= 100
+        oi_c = t.get("oi_contracts")
+        oi = _fnum(oi_c) * size if oi_c is not None else _fnum(t.get("oi"))
+        sp = _fnum(t.get("spot_price"))
+        if sp > 0:
+            spots.append(sp)
+        bid, ask, mark = _fnum(q.get("best_bid")), _fnum(q.get("best_ask")), _fnum(t.get("mark_price"))
+        px = mark if mark > 0 else ((bid + ask) / 2 if bid > 0 and ask > 0 else _fnum(t.get("close")))
+        recs.append({"sym": t["symbol"], "type": parts[0], "strike": strike, "expiry": exp, "oi": oi, "iv": iv, "px": px})
+    if not recs:
+        raise RuntimeError("no BTC options returned by Delta")
+    spots.sort()
+    return recs, (spots[len(spots) // 2] if spots else None)
+
+
+def _exp_dt(d):
+    return datetime(d.year, d.month, d.day, DELTA_EXPIRY_HOUR_UTC, 0, tzinfo=timezone.utc)
+
+
+OPT_HIST_FILE = STATE_DIR / "opt_hist.json"
+
+
+def _bs_delta(S, K, T, sigma, typ):
+    try:
+        d1 = (math.log(S / K) + 0.5 * sigma * sigma * T) / (sigma * math.sqrt(T))
+        n = 0.5 * (1 + math.erf(d1 / math.sqrt(2)))
+        return n if typ == "C" else n - 1
+    except Exception:
+        return 0.5 if typ == "C" else -0.5
+
+
+def _hist_add(recs, spot, ts):
+    """Keep a snapshot (OI, premium, IV per contract) every ~20 min for the last 6h, to measure what changed in ~2h."""
+    hist = _load_json(OPT_HIST_FILE, [])
+    if hist and ts - hist[-1]["ts"] < 1100:
+        return
+    hist = [h for h in hist if ts - h["ts"] < 6 * 3600]
+    hist.append({"ts": ts, "spot": spot, "d": {r["sym"]: [round(r["oi"], 4), round(r["px"], 2), round(r["iv"], 2)] for r in recs}})
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        OPT_HIST_FILE.write_text(json.dumps(hist), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _pick_ref(ts):
+    """Snapshot ~2h old (>=100 min); else the oldest one that is at least 30 min old; else None."""
+    hist = _load_json(OPT_HIST_FILE, [])
+    old = [h for h in hist if ts - h["ts"] >= 1800]
+    if not old:
+        return None
+    two_h = [h for h in old if ts - h["ts"] >= 6000]
+    return two_h[-1] if two_h else old[0]
+
+
+def classify_oi(recs, spot, ref, now_dt):
+    """Remark for EVERY (call/put, strike): what happened to OI since `ref`, with the spot-move effect removed from premium.
+    OI up + premium up = BUY · OI up + premium down = WRITE · OI down + premium up = SHORT_COVER · OI down + premium down = LONG_UNWIND
+    -> {("C"|"P", strike): (kind, dOI_btc, excess_premium_pct)}   kind also: OI_UP, OI_DOWN, FLAT"""
+    if not ref:
+        return {}
+    dS = spot - ref["spot"]
+    agg = {}
+    for r in recs:
+        old = ref["d"].get(r["sym"])
+        a = agg.setdefault((r["type"], r["strike"]), [0.0, 0.0, 0.0])
+        if not old:
+            continue
+        d_oi = r["oi"] - old[0]
+        w = max(abs(d_oi), 1e-9)
+        a[0] += d_oi
+        if r["px"] > 0 and old[1] > 0:
+            T = max((_exp_dt(r["expiry"]) - now_dt).total_seconds() / 86400, 0.02) / 365
+            sig = (r["iv"] or old[2] or 50) / 100
+            excess = (r["px"] - old[1]) - _bs_delta(spot, r["strike"], T, sig, r["type"]) * dS
+            a[1] += excess / old[1] * 100 * w
+            a[2] += w
+    thr, pth = env_float("OPT_MIN_OI_BTC", 2.0), env_float("OPT_MIN_PREMIUM_PCT", 3.0)
+    out = {}
+    for key, (d_oi, ws, w) in agg.items():
+        pct = ws / w if w else 0.0
+        if abs(d_oi) < thr:
+            kind = "FLAT"
+        elif d_oi > 0:
+            kind = "BUY" if pct >= pth else "WRITE" if pct <= -pth else "OI_UP"
+        else:
+            kind = "SHORT_COVER" if pct >= pth else "LONG_UNWIND" if pct <= -pth else "OI_DOWN"
+        out[key] = (kind, d_oi, pct)
+    return out
+
+
+def detect_buying(recs, spot, ref, now_dt):
+    """Only the BUY / WRITE strikes (used by the text summary)."""
+    return {k: v for k, v in classify_oi(recs, spot, ref, now_dt).items() if v[0] in ("BUY", "WRITE")}
+
+
+def _oi_baseline(recs, now_dt):
+    """OI change since the first snapshot of the UTC day (Delta gives no COI)."""
+    today = now_dt.strftime("%Y-%m-%d")
+    base = _load_json(OPT_BASE_FILE, None)
+    if not base or base.get("date") != today:
+        base = {"date": today, "oi": {r["sym"]: r["oi"] for r in recs}}
+        try:
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            OPT_BASE_FILE.write_text(json.dumps(base), encoding="utf-8")
+        except Exception:
+            pass
+    return base["oi"]
+
+
+def _max_pain(calls, puts):
+    best, best_k = None, None
+    for k in sorted(set(calls) | set(puts)):
+        pain = sum(oi * max(0.0, k - kc) for kc, oi in calls.items()) + sum(oi * max(0.0, kp - k) for kp, oi in puts.items())
+        if best is None or pain < best:
+            best, best_k = pain, k
+    return best_k
+
+
+def _walls(calls, puts, spot, n=3):
+    up = sorted(((k, v) for k, v in calls.items() if k > spot and v > 0), key=lambda kv: -kv[1])[:n]
+    dn = sorted(((k, v) for k, v in puts.items() if k < spot and v > 0), key=lambda kv: -kv[1])[:n]
+    return sorted(up), sorted(dn, reverse=True)           # resistance: low->high, support: high->low (nearest first)
+
+
+def _expiry_block(recs, spot, label, exp_dt, now_dt):
+    calls, puts = {}, {}
+    for r in recs:
+        side = calls if r["type"] == "C" else puts
+        side[r["strike"]] = side.get(r["strike"], 0.0) + r["oi"]
+    res, sup = _walls(calls, puts, spot)
+    ivs = [r["iv"] for r in recs if r["iv"] > 0 and abs(r["strike"] - spot) <= 0.03 * spot]
+    iv = sum(ivs) / len(ivs) if ivs else None
+    days = max((exp_dt - now_dt).total_seconds() / 86400, 0.01)
+    move = spot * iv / 100 * (days / 365) ** 0.5 if iv else None
+    tc, tp = sum(calls.values()), sum(puts.values())
+    return {"label": label, "calls": calls, "puts": puts, "res": res, "sup": sup, "max_pain": _max_pain(calls, puts),
+            "pcr": (tp / tc if tc else None), "iv": iv, "move": move, "days": days, "call_oi": tc, "put_oi": tp}
+
+
+def analyze_options(recs, spot, now_dt=None):
+    now_dt = now_dt or datetime.now(timezone.utc)
+    live = sorted({r["expiry"] for r in recs if _exp_dt(r["expiry"]) > now_dt + timedelta(minutes=30)})
+    if not live or not spot:
+        raise RuntimeError("no live expiry / spot")
+    forced = os.environ.get("OPT_EXPIRY", "").strip()
+    first = live[0]
+    if forced:
+        try:
+            d = datetime.strptime(forced.upper(), "%d%b%y").date()
+            if d in live:
+                first = d
+        except ValueError:
+            pass
+
+    def lab(d):
+        return "%s (expiry %s IST)" % (d.strftime("%d %b"), _exp_dt(d).astimezone(IST).strftime("%I:%M %p").lstrip("0"))
+
+    near = _expiry_block([r for r in recs if r["expiry"] == first], spot, lab(first), _exp_dt(first), now_dt)
+    nxt = [d for d in live if d > first]
+    second = _expiry_block([r for r in recs if r["expiry"] == nxt[0]], spot, lab(nxt[0]), _exp_dt(nxt[0]), now_dt) if nxt else None
+    in30 = [d for d in live if (_exp_dt(d) - now_dt).days <= 30]
+    comb_recs = [r for r in recs if r["expiry"] in in30]
+    comb = _expiry_block(comb_recs, spot, "All expiries within 30 days", _exp_dt(in30[-1]), now_dt)
+    # fresh OI (today) per strike on the combined set
+    base = _oi_baseline(recs, now_dt)
+    add_c, add_p = {}, {}
+    for r in comb_recs:
+        d = r["oi"] - base.get(r["sym"], 0.0)
+        (add_c if r["type"] == "C" else add_p)[r["strike"]] = (add_c if r["type"] == "C" else add_p).get(r["strike"], 0.0) + d
+    fresh_up = sorted(((k, v) for k, v in add_c.items() if k > spot and v > 0), key=lambda kv: -kv[1])[:2]
+    fresh_dn = sorted(((k, v) for k, v in add_p.items() if k < spot and v > 0), key=lambda kv: -kv[1])[:2]
+    ts = now_dt.timestamp()
+    ref = _pick_ref(ts)
+    near["flow_all"] = classify_oi([r for r in recs if r["expiry"] == first], spot, ref, now_dt)
+    comb["flow_all"] = classify_oi(comb_recs, spot, ref, now_dt)
+    near["flow"] = {k: v for k, v in near["flow_all"].items() if v[0] in ("BUY", "WRITE")}
+    comb["flow"] = {k: v for k, v in comb["flow_all"].items() if v[0] in ("BUY", "WRITE")}
+    _hist_add(recs, spot, ts)
+    return {"spot": spot, "near": near, "second": second, "comb": comb, "fresh_up": fresh_up, "fresh_dn": fresh_dn,
+            "ts": ts, "flow_win": int((ts - ref["ts"]) / 60) if ref else None}
+
+
+def _kfmt(k):
+    return format(k, ",.0f")
+
+
+def _wall_line(items):
+    return " · ".join("%s (%s BTC)" % (_kfmt(k), format(v, ",.0f")) for k, v in items) or "no big wall"
+
+
+def option_text(an):
+    sp, n, c = an["spot"], an["near"], an["comb"]
+    lines = ["🎯 <b>BTC Option Chain · Delta India</b>", "💵 Spot: <b>$%s</b>" % format(sp, ",.0f"), ""]
+    for b in [n] + ([an["second"]] if an.get("second") else []):
+        lines.append("━ <b>%s</b>" % b["label"])
+        lines.append("🔴 Resistance (Call OI): %s" % _wall_line(b["res"][:2]))
+        lines.append("🟢 Support (Put OI): %s" % _wall_line(b["sup"][:2]))
+        extra = []
+        if b["max_pain"]:
+            extra.append("Max pain %s" % _kfmt(b["max_pain"]))
+        if b["pcr"]:
+            extra.append("PCR %.2f" % b["pcr"])
+        if b["iv"]:
+            extra.append("IV %.0f%%" % b["iv"])
+        if extra:
+            lines.append("📌 " + " · ".join(extra))
+        if b["move"]:
+            lines.append("↔️ Expected move ≈ ±$%s (±%.1f%%) → $%s – $%s"
+                         % (format(b["move"], ",.0f"), b["move"] / sp * 100, format(sp - b["move"], ",.0f"), format(sp + b["move"], ",.0f")))
+        lines.append("")
+    lines.append("━ <b>Swing view (30 days)</b>")
+    lines.append("🔴 Resistance: %s" % _wall_line(c["res"]))
+    lines.append("🟢 Support: %s" % _wall_line(c["sup"]))
+    if c["sup"]:
+        lines.append("⬇️ Last big put wall: <b>$%s</b> (isse neeche bada support nahi)" % _kfmt(min(k for k, _ in c["sup"])))
+    if c["res"]:
+        lines.append("⬆️ Last big call wall: <b>$%s</b>" % _kfmt(max(k for k, _ in c["res"])))
+    lines += ["", "🛒 <b>BUYING FLOW</b> " + ("(pichle ~%d min)" % an["flow_win"] if an.get("flow_win") else "")]
+    if not an.get("flow_win"):
+        lines.append("Pehla snapshot hai, buying/writing ka data ~30 min baad dikhega.")
+    else:
+        tot_c = tot_p = 0.0
+        for title, flow in (("Nearest expiry", n.get("flow") or {}), ("30 din", c.get("flow") or {})):
+            cs = sorted(((k, v[1]) for (t, k), v in flow.items() if t == "C" and v[0] == "BUY"), key=lambda kv: -kv[1])[:3]
+            ps = sorted(((k, v[1]) for (t, k), v in flow.items() if t == "P" and v[0] == "BUY"), key=lambda kv: -kv[1])[:3]
+            if title == "30 din":
+                tot_c = sum(v[1] for (t, k), v in flow.items() if t == "C" and v[0] == "BUY")
+                tot_p = sum(v[1] for (t, k), v in flow.items() if t == "P" and v[0] == "BUY")
+            lines.append("<b>%s</b>" % title)
+            lines.append("  📈 CALL buying: %s" % (", ".join("%s (+%s)" % (_kfmt(k), format(v, ",.0f")) for k, v in cs) or "koi saaf nahi"))
+            lines.append("  📉 PUT buying: %s" % (", ".join("%s (+%s)" % (_kfmt(k), format(v, ",.0f")) for k, v in ps) or "koi saaf nahi"))
+        if tot_c > 1.25 * tot_p and tot_c > 0:
+            lines.append("➡️ <b>Call buying zyada</b> (%s vs %s BTC): buyers ka jhukaav upar" % (format(tot_c, ",.0f"), format(tot_p, ",.0f")))
+        elif tot_p > 1.25 * tot_c and tot_p > 0:
+            lines.append("➡️ <b>Put buying zyada</b> (%s vs %s BTC): buyers ka jhukaav neeche" % (format(tot_p, ",.0f"), format(tot_c, ",.0f")))
+        else:
+            lines.append("➡️ Call aur put buying lagbhag barabar (%s vs %s BTC)" % (format(tot_c, ",.0f"), format(tot_p, ",.0f")))
+        lines.append("<i>Buying = OI badha aur premium spot-move se zyada badha. Andaaza hai, trade data nahi.</i>")
+    fresh = []
+    if an["fresh_dn"]:
+        fresh.append("🟢 Puts: " + ", ".join("%s (+%s)" % (_kfmt(k), format(v, ",.0f")) for k, v in an["fresh_dn"]))
+    if an["fresh_up"]:
+        fresh.append("🔴 Calls: " + ", ".join("%s (+%s)" % (_kfmt(k), format(v, ",.0f")) for k, v in an["fresh_up"]))
+    if fresh:
+        lines += ["", "🆕 <b>Aaj naya OI (BTC)</b>"] + fresh
+    lines += ["", "🕐 %s" % ist_time(),
+              "<i>Levels = jahan bade positions hain (Delta India). Guarantee nahi, OI badalta rehta hai.</i>"]
+    return "\n".join(lines)
+
+
+REMARK = {"BUY": ("BUYING", True), "WRITE": ("WRITING", False), "SHORT_COVER": ("SHORT COVER", False),
+          "LONG_UNWIND": ("LONG UNWIND", False), "OI_UP": ("OI UP", False), "OI_DOWN": ("OI DOWN", False)}
+REMARK_COLOR = {"BUY_C": "#b00000", "BUY_P": "#00703c", "WRITE": "#c26a00", "SHORT_COVER": "#1f5fbf", "LONG_UNWIND": "#7a3fbf",
+                "OI_UP": "#666666", "OI_DOWN": "#666666", "FLAT": "#9a9a9a"}
+
+
+def _remark(t, kind, d_oi):
+    side = "CALL" if t == "C" else "PUT"
+    if kind == "FLAT":
+        return "NO CHANGE", REMARK_COLOR["FLAT"], False
+    name, bold = REMARK[kind]
+    col = REMARK_COLOR.get("BUY_" + t) if kind == "BUY" else REMARK_COLOR[kind]
+    sign = "+" if d_oi > 0 else "-"
+    return "%s %s %s%s" % (side, name, sign, format(abs(d_oi), ",.0f")), col, bold
+
+
+def _total_box(b, win, show_pain=False):
+    """Compact TOTAL table that sits INSIDE the plot (top-right corner)."""
+    f = lambda x: format(x, ",.0f")
+    lines = ["TOTAL (all strikes)", "Call OI %s | Put OI %s BTC" % (f(b["call_oi"]), f(b["put_oi"])),
+             "PCR %s%s" % (("%.2f" % b["pcr"]) if b["pcr"] else "-",
+                           (" | Max pain %s" % f(b["max_pain"])) if show_pain and b.get("max_pain") else "")]
+    fa = b.get("flow_all") or {}
+    if fa:
+        def tot(t, kind):
+            return sum(v[1] for (tt, k), v in fa.items() if tt == t and v[0] == kind)
+        cb, pb = tot("C", "BUY"), tot("P", "BUY")
+        lines.append("%-14s%6s %6s" % ("Last ~%d min" % win, "CALL", "PUT"))
+        lines.append("%-14s%6s %6s" % ("BUYING", "+" + f(cb), "+" + f(pb)))
+        lines.append("%-14s%6s %6s" % ("WRITING", "+" + f(tot("C", "WRITE")), "+" + f(tot("P", "WRITE"))))
+        lines.append("%-14s%6s %6s" % ("SHORT COVER", f(abs(tot("C", "SHORT_COVER"))), f(abs(tot("P", "SHORT_COVER")))))
+        lines.append("%-14s%6s %6s" % ("LONG UNWIND", f(abs(tot("C", "LONG_UNWIND"))), f(abs(tot("P", "LONG_UNWIND")))))
+        if cb > 1.25 * pb and cb > 0:
+            lines.append("Buyers lean: CALL (up)")
+        elif pb > 1.25 * cb and pb > 0:
+            lines.append("Buyers lean: PUT (down)")
+        else:
+            lines.append("Buyers lean: balanced")
+    else:
+        lines.append("Remarks: ~30 min baad (pehla snapshot)")
+    return "\n".join(lines)
+
+
+def render_chart(an):
+    """PNG bytes: a remark above EVERY OI column + a TOTAL box on the right of each panel. None if matplotlib is missing."""
+    try:
+        import io
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except Exception:
+        return None
+    sp = an["spot"]
+    win = an.get("flow_win") or 0
+    fig, axes = plt.subplots(2, 1, figsize=(14, 13), dpi=100)
+    for ax, b in zip(axes, [an["near"], an["comb"]]):
+        ks = sorted(k for k in set(b["calls"]) | set(b["puts"]) if 0.8 * sp <= k <= 1.2 * sp)
+        if not ks:
+            ax.set_title(b["label"] + " (no data)")
+            continue
+        diffs = [y - x for x, y in zip(ks, ks[1:]) if y > x]
+        step = min(diffs) if diffs else 1000.0
+        w = step * 0.4
+        res_k, sup_k = {k for k, _ in b["res"]}, {k for k, _ in b["sup"]}
+        cvals = [b["calls"].get(k, 0) for k in ks]
+        pvals = [b["puts"].get(k, 0) for k in ks]
+        ax.bar([k - w / 2 for k in ks], cvals, width=w, color="#e05555", label="Call OI",
+               edgecolor=["black" if k in res_k else "none" for k in ks], linewidth=[1.6 if k in res_k else 0 for k in ks])
+        ax.bar([k + w / 2 for k in ks], pvals, width=w, color="#2fa36b", label="Put OI",
+               edgecolor=["black" if k in sup_k else "none" for k in ks], linewidth=[1.6 if k in sup_k else 0 for k in ks])
+        top = max(cvals + pvals + [1])
+        fa = b.get("flow_all") or {}
+        for k in ks:                                           # remark above EVERY column
+            for t, x, h in (("C", k - w / 2, b["calls"].get(k, 0)), ("P", k + w / 2, b["puts"].get(k, 0))):
+                if not fa:
+                    break
+                kind, d_oi, _ = fa.get((t, k), ("FLAT", 0.0, 0.0))
+                txt, col, bold = _remark(t, kind, d_oi)
+                ax.text(x, h + top * 0.012, txt, rotation=90, ha="center", va="bottom", fontsize=6.2,
+                        fontweight="bold" if bold else "normal", color=col)
+        ax.set_ylim(0, top * (2.1 if fa else 1.35))
+        ax.axvline(sp, color="black", ls="--", lw=1.3)
+        ax.annotate("Spot %s" % _kfmt(sp), xy=(sp, 1.0), xycoords=("data", "axes fraction"), xytext=(0, 3),
+                    textcoords="offset points", ha="center", va="bottom", fontsize=9, fontweight="bold")
+        if b["max_pain"] and b is an["near"]:
+            ax.axvline(b["max_pain"], color="#7a5cff", ls=":", lw=1.5)
+        ax.set_title(b["label"], fontsize=11, fontweight="bold", loc="left")
+        ax.set_ylabel("Open interest (BTC)")
+        ax.set_xticks(ks)
+        ax.set_xticklabels([_kfmt(k) for k in ks], rotation=60, fontsize=8)
+        ax.legend(loc="upper left", fontsize=8)
+        ax.grid(axis="y", alpha=0.25)
+        ax.text(0.995, 0.985, _total_box(b, win, b is an["near"]), transform=ax.transAxes, va="top", ha="right", fontsize=8,
+                family="monospace", zorder=10, multialignment="left",
+                bbox=dict(boxstyle="round,pad=0.45", facecolor="white", edgecolor="#777777", alpha=0.96))
+    fig.suptitle("BTC Options · Delta India · %s" % ist_time(), fontsize=13, fontweight="bold")
+    fig.text(0.01, 0.005, "BUYING = OI up + premium up (spot effect removed)  |  WRITING = OI up + premium down  |  "
+             "SHORT COVER = OI down + premium up  |  LONG UNWIND = OI down + premium down  |  black outline = biggest walls",
+             fontsize=8, color="#444444")
+    fig.subplots_adjust(left=0.06, right=0.985, top=0.94, bottom=0.07, hspace=0.28)
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", bbox_inches="tight")
+    plt.close(fig)
+    return buf.getvalue()
+
+
+def tg_photo(token, chat, png, caption=""):
+    try:
+        r = requests.post("https://api.telegram.org/bot%s/sendPhoto" % token,
+                          data={"chat_id": chat, "caption": caption[:1000], "parse_mode": "HTML"},
+                          files={"photo": ("btc_options.png", png, "image/png")}, timeout=40)
+        if r.ok:
+            return True, ""
+        try:
+            return False, r.json().get("description", "HTTP %s" % r.status_code)
+        except Exception:
+            return False, "HTTP %s" % r.status_code
+    except Exception as e:
+        return False, str(e)
+
+
+# ───────────────────────── MONITORS: price-speed alarm, news, liquidations, Fear & Greed ─────────────────────────
+MON_FILE = STATE_DIR / "monitors.json"
+RULES = [("10 min", 600, 2.0, 1.0), ("1 hour", 3600, 4.0, 2.0), ("24 hours", 86400, 7.0, 3.0)]  # label, secs, alert %, re-alert step %
+NEWS_FEEDS = [
+    ("Google News", "https://news.google.com/rss/search?q=bitcoin+when:1d&hl=en-US&gl=US&ceid=US:en"),
+    ("Google News", "https://news.google.com/rss/search?q=crypto+(NSA+OR+SEC+OR+hack+OR+ban+OR+quantum+OR+liquidations+OR+ETF)+when:1d&hl=en-US&gl=US&ceid=US:en"),
+    ("CoinDesk", "https://www.coindesk.com/arc/outboundfeeds/rss/"),
+    ("The Block", "https://www.theblock.co/rss.xml"),
+    ("Cointelegraph", "https://cointelegraph.com/rss"),
+]
+TOPIC_RE = re.compile(r"bitcoin|\bbtc\b|crypto|ethereum|stablecoin|\betfs?\b|microstrategy|binance|coinbase|tether|blockchain", re.I)
+STRONG_RE = re.compile(r"\bnsa\b|\bcisa\b|quantum|cryptograph|encryption|\bhack|exploit|stolen|breach|\bban(s|ned)?\b|crackdown|lawsuit"
+                       r"|\bsues?\b|liquidat|crash|plunge|plummet|bankrupt|insolven|\bhalt|emergency|sanction|seiz|collapse|depeg", re.I)
+WEAK_RE = re.compile(r"\bsec\b|cftc|\bfed\b|fomc|\bcpi\b|rate (hike|cut)|tariff|etf (approv|outflow|inflow|filing)|record|surge|soar"
+                     r"|rally|slump|tumble|sell-?off|treasury|\bfbi\b|\bdoj\b", re.I)
+
+
+def _load_json(path, default):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def kraken_ohlc(interval):
+    """[(ts_close, close)] from Kraken OHLC (interval minutes)."""
+    r = requests.get("https://api.kraken.com/0/public/OHLC", params={"pair": "XBTUSD", "interval": interval},
+                     headers=UA, timeout=20)
+    r.raise_for_status()
+    j = r.json()
+    if j.get("error"):
+        raise RuntimeError(str(j["error"])[:80])
+    res = j["result"]
+    key = [k for k in res if k != "last"][0]
+    return [(float(x[0]) + interval * 60, float(x[4])) for x in res[key]]
+
+
+def live_price():
+    try:
+        r = requests.get("https://api.exchange.coinbase.com/products/BTC-USD/ticker", headers=UA, timeout=12)
+        r.raise_for_status()
+        return float(r.json()["price"])
+    except Exception:
+        r = requests.get("https://api.kraken.com/0/public/Ticker", params={"pair": "XBTUSD"}, headers=UA, timeout=12)
+        r.raise_for_status()
+        return float(list(r.json()["result"].values())[0]["c"][0])
+
+
+def fetch_fng():
+    r = requests.get("https://api.alternative.me/fng/", params={"limit": 2}, headers=UA, timeout=15)
+    r.raise_for_status()
+    d = r.json()["data"]
+    return int(d[0]["value"]), str(d[0]["value_classification"])
+
+
+def fetch_feed(url):
+    r = requests.get(url, headers=UA, timeout=15)
+    r.raise_for_status()
+    out = []
+    for it in ET.fromstring(r.content).iter("item"):
+        title = (it.findtext("title") or "").strip()
+        link = (it.findtext("link") or "").strip()
+        try:
+            ts = parsedate_to_datetime(it.findtext("pubDate")).timestamp()
+        except Exception:
+            ts = None
+        if title and link:
+            out.append((title, link, ts, (it.findtext("source") or "").strip()))
+    return out
+
+
+def okx_liquidations(now, window=900):
+    """BTC-USDT swap liquidations on OKX in the last `window` s (lower bound: API returns only the newest ones)."""
+    r = requests.get("https://www.okx.com/api/v5/public/liquidation-orders",
+                     params={"instType": "SWAP", "uly": "BTC-USDT", "state": "filled"}, headers=UA, timeout=15)
+    r.raise_for_status()
+    j = r.json()
+    if str(j.get("code")) != "0":
+        raise RuntimeError("okx code %s" % j.get("code"))
+    longs = shorts = 0.0
+    n = 0
+    for grp in j.get("data", []):
+        for d in grp.get("details", []):
+            if now - int(d["ts"]) / 1000 > window:
+                continue
+            usd = float(d["sz"]) * 0.01 * float(d["bkPx"])      # BTC-USDT-SWAP: 1 contract = 0.01 BTC
+            is_long = d.get("posSide") == "long" or (d.get("posSide") in ("net", "", None) and d.get("side") == "sell")
+            if is_long:
+                longs += usd
+            else:
+                shorts += usd
+            n += 1
+    return longs, shorts, n
+
+
+class Monitor:
+    """Runs in a background thread so block scanning (slow) never delays these alerts."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.st = _load_json(MON_FILE, {"news_seen": [], "lvl": {}, "t": {}})
+        self.hist = []                 # [(ts, price)] sorted
+        self.due = {"px": 0, "news": 0, "fg": 0, "liq": 0, "opt": 0}
+        self.opt = None                # cached option levels {"ts","spot","sup","res"}
+        self.now = 0.0
+        self.fg = None                 # (value, class)
+        self.news_sent = []            # timestamps (rate limit)
+        self.liq_t, self.liq_fail = 0.0, 0
+
+    def send(self, text):
+        if self.cfg["token"] and self.cfg["chat"]:
+            ok, err = tg_send(self.cfg["token"], self.cfg["chat"], text)
+            if not ok:
+                log("ERROR telegram monitor: %s" % err)
+        else:
+            print(text, "\n")
+
+    def save(self):
+        try:
+            self.st["news_seen"] = self.st["news_seen"][-600:]
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            MON_FILE.write_text(json.dumps(self.st), encoding="utf-8")
+        except Exception:
+            pass
+
+    # ---- price-speed alarm ----
+    def prefill(self):
+        pts = {}
+        for interval in (15, 1):
+            try:
+                for ts, px in kraken_ohlc(interval):
+                    pts[ts] = px
+            except Exception as e:
+                log("WARN price history prefill (%dm) failed: %s" % (interval, str(e)[:70]))
+        self.hist = sorted(pts.items())
+        log("price history: %d points" % len(self.hist))
+
+    def ref(self, now, secs):
+        target = now - secs
+        older = [p for p in self.hist if p[0] <= target]
+        if not older or target - older[-1][0] > max(1800, secs * 0.15):
+            return None
+        return older[-1][1]
+
+    def moves(self, now, px):
+        out = {}
+        for label, secs, th, step in RULES:
+            r = self.ref(now, secs)
+            if r:
+                out[label] = ((px - r) / r * 100, r)
+        return out
+
+    def tick_price(self, now):
+        px = live_price()
+        self.hist.append((now, px))
+        self.hist = [p for p in self.hist if p[0] > now - 26 * 3600]
+        mv = self.moves(now, px)
+        fired = []
+        for label, secs, th, step in RULES:
+            if label not in mv:
+                continue
+            move = mv[label][0]
+            for direction, m in (("down", -move), ("up", move)):
+                key = label + direction
+                last = self.st["lvl"].get(key, 0)
+                if m >= th and m >= max(th, last + step) and now - self.st["t"].get(key, 0) >= 120:
+                    fired.append((label, direction, move, mv[label][1]))
+                    self.st["lvl"][key] = m
+                    self.st["t"][key] = now
+                elif m < th / 2:
+                    self.st["lvl"][key] = 0
+        if fired:
+            self.send(self.price_message(px, mv, fired))
+            self.save()
+        self.check_breach(px, now)
+
+    def check_breach(self, px, now):
+        """Spot crossed the nearest big put wall (support) or call wall (resistance) from the option chain."""
+        o = self.opt
+        if not o or now - o["ts"] > 3 * 3600:
+            return
+        events = []
+        if o["sup"] and px < max(o["sup"]) * 0.998:
+            s1 = max(o["sup"])
+            lower = sorted((k for k in o["sup"] if k < px), reverse=True)
+            events.append(("support", s1, "⚠️ <b>Options SUPPORT toot gaya</b>",
+                           "Agla put wall: %s" % (" · ".join("$" + _kfmt(k) for k in lower) if lower
+                                                   else "neeche koi bada put wall nahi")))
+        if o["res"] and px > min(o["res"]) * 1.002:
+            r1 = min(o["res"])
+            higher = sorted(k for k in o["res"] if k > px)
+            events.append(("resistance", r1, "🚀 <b>Options RESISTANCE paar</b>",
+                           "Agla call wall: %s" % (" · ".join("$" + _kfmt(k) for k in higher) if higher
+                                                    else "upar koi bada call wall nahi")))
+        for kind, level, head, tail in events:
+            key = "breach-%s-%d" % (kind, level)
+            if now - self.st["t"].get(key, 0) < 7200:
+                continue
+            self.st["t"][key] = now
+            self.send("%s\n💵 Spot $%s vs level $%s (Delta India OI)\n%s\n🕐 %s"
+                      % (head, format(px, ",.0f"), _kfmt(level), tail, ist_time()))
+            self.save()
+
+    def price_message(self, px, mv, fired):
+        down = sum(1 for f in fired if f[1] == "down") >= sum(1 for f in fired if f[1] == "up")
+        inr = btc_inr(px)
+        lines = ["🔻🚨 <b>BTC CRASH ALERT</b>" if down else "🚀 <b>BTC PUMP ALERT</b>", "",
+                 "💵 <b>$%s</b>%s" % (format(px, ",.0f"), " · %s" % fmt_inr(inr) if inr else "")]
+        for label, direction, move, ref in fired:
+            lines.append("%s <b>%s in %s</b> (from $%s)" % ("📉" if move < 0 else "📈", format(move, "+.1f") + "%",
+                                                              label, format(ref, ",.0f")))
+        rest = ["%s: %s" % (l, format(v[0], "+.1f") + "%") for l, v in mv.items() if l not in [f[0] for f in fired]]
+        if rest:
+            lines.append("   " + " · ".join(rest))
+        if self.fg:
+            lines.append("😨 Fear & Greed: %d (%s)" % self.fg)
+        if self.opt and self.now - self.opt["ts"] < 3 * 3600:
+            lines.append("🎯 Options: support %s | resistance %s" % (
+                " · ".join(_kfmt(k) for k in sorted(self.opt["sup"], reverse=True)) or "-",
+                " · ".join(_kfmt(k) for k in sorted(self.opt["res"])) or "-"))
+        lines += ["🕐 %s" % ist_time(), "<i>Price-speed alarm: check the news before acting.</i>"]
+        return "\n".join(lines)
+
+    # ---- news ----
+    def tick_news(self, now):
+        fresh_start = not self.st["news_seen"]
+        seen = set(self.st["news_seen"])
+        cand = []
+        for src, url in NEWS_FEEDS:
+            try:
+                for title, link, ts, source in fetch_feed(url):
+                    key = re.sub(r"[^a-z0-9]", "", title.rsplit(" - ", 1)[0].lower())[:70]
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    self.st["news_seen"].append(key)
+                    if fresh_start:
+                        continue                       # first run: remember, don't alert
+                    if ts and now - ts > 3 * 3600:
+                        continue                       # old
+                    if not TOPIC_RE.search(title):
+                        continue
+                    strong = bool(STRONG_RE.search(title))
+                    if strong or (WEAK_RE.search(title) and re.search(r"bitcoin|\bbtc\b", title, re.I)):
+                        cand.append((strong, title, link, source or src))
+            except Exception as e:
+                log("WARN news feed failed (%s): %s" % (src, str(e)[:60]))
+        self.news_sent = [t for t in self.news_sent if now - t < 3600]
+        room = max(0, 15 - len(self.news_sent))
+        cand.sort(key=lambda c: not c[0])
+        cand = cand[:min(6, room)]
+        if cand:
+            lines = ["📰 <b>BTC / crypto news</b>", ""]
+            for strong, title, link, source in cand:
+                lines.append("%s %s <i>(%s)</i>\n   <a href=\"%s\">open</a>" % (
+                    "🚨" if strong else "•", html.escape(title), html.escape(source), html.escape(link, quote=True)))
+            lines.append("\n🕐 %s" % ist_time())
+            self.send("\n".join(lines))
+            self.news_sent += [now] * len(cand)
+        self.save()
+
+    # ---- Fear & Greed ----
+    def tick_fg(self, now):
+        val, cls = fetch_fng()
+        old = self.fg
+        self.fg = (val, cls)
+        if old and ((cls != old[1] and cls in ("Extreme Fear", "Extreme Greed")) or abs(val - old[0]) >= 15):
+            self.send("😨 <b>Fear &amp; Greed: %d (%s)</b>\nwas %d (%s)\n🕐 %s" % (val, cls, old[0], old[1], ist_time()))
+
+    # ---- liquidations ----
+    def tick_liq(self, now):
+        if self.liq_fail >= 5:
+            return
+        try:
+            longs, shorts, n = okx_liquidations(now)
+            self.liq_fail = 0
+        except Exception as e:
+            self.liq_fail += 1
+            log("WARN liquidations (OKX) failed %d/5: %s" % (self.liq_fail, str(e)[:60]))
+            return
+        total = longs + shorts
+        if total >= env_float("LIQ_ALERT_USD", 20e6) and now - self.liq_t >= 900:
+            self.liq_t = now
+            side = "LONGS wiped out (price falling)" if longs >= shorts else "SHORTS wiped out (price rising)"
+            self.send("⚡ <b>Liquidation wave · OKX BTC</b>\n💥 Last 15 min: <b>%s</b> (%d orders)\n"
+                      "🔴 Longs: %s · 🟢 Shorts: %s\n%s\n🕐 %s\n<i>OKX only, so the real market total is higher.</i>"
+                      % (usd_short(total, sign=False), n, usd_short(longs, sign=False), usd_short(shorts, sign=False),
+                         side, ist_time()))
+
+    # ---- option chain (Delta India) ----
+    def send_options(self, an):
+        png = render_chart(an)
+        if png and self.cfg["token"] and self.cfg["chat"]:
+            ok, err = tg_photo(self.cfg["token"], self.cfg["chat"], png, "🎯 <b>BTC option chain · support / resistance</b>")
+            if not ok:
+                log("WARN option chart not sent: %s" % err)
+        elif not png:
+            log("WARN matplotlib missing - option chart skipped (text only)")
+        self.send(option_text(an))
+
+    def tick_opt(self, now, force=False):
+        recs, spot = fetch_delta_options()
+        an = analyze_options(recs, spot)
+        c = an["comb"]
+        self.opt = {"ts": now, "spot": spot, "sup": [k for k, _ in c["sup"]], "res": [k for k, _ in c["res"]]}
+        dt_ = datetime.now(IST)
+        slot = "%s-%02d" % (dt_.strftime("%Y-%m-%d"), dt_.hour // 2 * 2)       # full report every 2h (IST 00, 02, ... 22)
+        if force or slot != self.st.get("opt_slot"):
+            self.send_options(an)
+            self.st["opt_slot"] = slot
+            self.save()
+            log("option chain report sent (slot %s)" % slot)
+
+    def step(self, now):
+        self.now = now
+        for name, every, fn in (("px", 30, self.tick_price), ("news", 180, self.tick_news),
+                                ("fg", 1800, self.tick_fg), ("liq", 120, self.tick_liq), ("opt", 600, self.tick_opt)):
+            if now >= self.due[name]:
+                self.due[name] = now + every
+                try:
+                    fn(now)
+                except Exception as e:
+                    log("WARN monitor %s failed: %s" % (name, str(e)[:80]))
+
+    def snapshot(self, now):
+        """One-off status text (used by --reports to prove every data source works)."""
+        lines = ["🩺 <b>Monitor snapshot</b>"]
+        try:
+            px = live_price()
+            self.hist.append((now, px))
+            mv = self.moves(now, px)
+            lines.append("💵 BTC $%s" % format(px, ",.0f"))
+            lines.append("   " + (" · ".join("%s: %s" % (l, format(v[0], "+.1f") + "%") for l, v in mv.items()) or "history n/a"))
+        except Exception as e:
+            lines.append("💵 price: unavailable (%s)" % str(e)[:50])
+        try:
+            self.fg = fetch_fng()
+            lines.append("😨 Fear & Greed: %d (%s)" % self.fg)
+        except Exception as e:
+            lines.append("😨 Fear & Greed: unavailable (%s)" % str(e)[:50])
+        try:
+            longs, shorts, n = okx_liquidations(now)
+            lines.append("⚡ OKX liquidations (15 min): %s (%d orders)" % (usd_short(longs + shorts, sign=False), n))
+        except Exception as e:
+            lines.append("⚡ OKX liquidations: unavailable (%s)" % str(e)[:50])
+        try:
+            recs, spot = fetch_delta_options()
+            an = analyze_options(recs, spot)
+            self.opt = {"ts": now, "spot": spot, "sup": [k for k, _ in an["comb"]["sup"]], "res": [k for k, _ in an["comb"]["res"]]}
+            lines.append("🎯 Option chain (Delta India): %d contracts OK" % len(recs))
+        except Exception as e:
+            lines.append("🎯 Option chain: unavailable (%s)" % str(e)[:50])
+        ok = 0
+        for src, url in NEWS_FEEDS:
+            try:
+                fetch_feed(url)
+                ok += 1
+            except Exception:
+                pass
+        lines.append("📰 News feeds working: %d/%d" % (ok, len(NEWS_FEEDS)))
+        lines.append("🕐 %s" % ist_time())
+        return "\n".join(lines)
+
+
+def monitor_thread(cfg, end_ts, stop):
+    try:
+        m = Monitor(cfg)
+        m.prefill()
+        log("monitors started (price-speed, news, Fear&Greed, liquidations)")
+        while not stop.is_set() and time.time() < end_ts:
+            m.step(time.time())
+            stop.wait(10)
+        m.save()
+    except Exception as e:
+        log("ERROR monitor thread: %s" % str(e)[:100])
+
+
 # ───────────────────────── main ─────────────────────────
 def cycle(cfg, labels, seen, lookback, allow_silent):
     """One scan. Returns True if data could be fetched."""
@@ -826,12 +1613,22 @@ def main():
     if args.reports:
         rs = load_rs()
         maybe_reports(cfg, rs, force=True)
+        m = Monitor(cfg)
+        m.prefill()
+        m.send(m.snapshot(time.time()))
+        try:
+            m.tick_opt(time.time(), force=True)
+        except Exception as e:
+            log("WARN option report failed: %s" % str(e)[:100])
         return 0
 
     seen, had_state = load_seen()
     rs = load_rs()
     labels = load_labels()
     end = time.time() + loop_min * 60
+    stop_evt = threading.Event()
+    if loop_min > 0 and os.environ.get("MONITORS", "true").lower() != "false":
+        threading.Thread(target=monitor_thread, args=(cfg, end, stop_evt), daemon=True).start()
     log("start: min %s BTC, mode %s" % (format(cfg["min_btc"], ",.0f"),
         "loop %.0f min / poll %ss" % (loop_min, poll) if loop_min > 0 else "one-shot"))
     first, ok_cycles, n = True, 0, 0
@@ -852,6 +1649,7 @@ def main():
         if loop_min <= 0 or time.time() + poll >= end:
             break
         time.sleep(poll)
+    stop_evt.set()
     save_seen(seen)
     log("done (%d polls, %d ok)" % (n, ok_cycles))
     return 0 if ok_cycles else 1
