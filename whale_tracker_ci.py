@@ -6,6 +6,8 @@ Each run: finds big BTC transactions (confirmed in the lookback window + mempool
 labels who is behind them (free open datasets + labels_custom.json), and sends
 a Telegram alert. Seen txids are kept in state/seen.json (restored via Actions cache).
 
+Alert ON/OFF: file ke shuru mein ALERT_* lines (True / False).
+
 Env:  TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID           (GitHub Secrets)
       MIN_BTC=1500  MEGA_BTC=2000  LOOKBACK_MIN=45  FIRST_RUN_SILENT=true
       LOOP_MINUTES=0 (one-shot) or e.g. 345 (poll continuously)   POLL_SEC=60
@@ -28,6 +30,19 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 import requests
+
+# ╔══════════════════════════ ALERT ON / OFF  (har alert ki ek line) ═══════════════════════════╗
+#   True = ON,  False = OFF.  Badalke commit karo, agle session se lagu ho jayega.
+ALERT_WHALE_TRANSFERS = True    # bade BTC whale transfer (MIN_BTC se upar) + labels + bullish/bearish
+ALERT_ETF_REPORT      = True    # roz ka ETF flow report (BlackRock IBIT wagairah)
+ALERT_ORDERFLOW       = True    # har 6 ghante order-flow report (Binance / Coinbase / Kraken buy-sell)
+ALERT_PRICE_SPEED     = True    # CRASH / PUMP alarm (10 min / 1 ghanta / 24 ghante)
+ALERT_NEWS            = True    # fresh breaking news (sirf pichle 20 minute ki)
+ALERT_LIQUIDATION     = True    # liquidation wave (OKX)
+ALERT_FEAR_GREED      = True    # Fear & Greed extreme / bada badlaav
+ALERT_OPTION_CHAIN    = True    # option chain chart + summary har 2 ghante
+ALERT_OPTION_BREACH   = True    # option support / resistance toot-ne par turant alert
+# ╚═════════════════════════════════════════════════════════════════════════════════════════════╝
 
 BASE = Path(__file__).parent
 STATE_DIR = Path(os.environ.get("STATE_DIR", BASE / "state"))
@@ -723,7 +738,7 @@ def maybe_reports(cfg, rs, force=False):
         print(text, "\n")
         return True
 
-    if force or now - rs.get("etf_checked", 0) >= 1200:
+    if ALERT_ETF_REPORT and (force or now - rs.get("etf_checked", 0) >= 1200):
         rs["etf_checked"] = now
         try:
             j = requests.get(ETF_URL, headers=UA, timeout=25)
@@ -740,7 +755,7 @@ def maybe_reports(cfg, rs, force=False):
 
     dt = datetime.now(IST)
     slot = "%s-%02d" % (dt.strftime("%Y-%m-%d"), dt.hour // 6 * 6)
-    if force or (slot != rs.get("flow_slot") and now - rs.get("flow_try", 0) >= 900):
+    if ALERT_ORDERFLOW and (force or (slot != rs.get("flow_slot") and now - rs.get("flow_try", 0) >= 900)):
         rs["flow_try"] = now
         try:
             msg = flow_message(6, env_float("FLOW_BIG_BTC", 10))
@@ -842,7 +857,7 @@ def _pick_ref(ts):
 
 def classify_oi(recs, spot, ref, now_dt):
     """Remark for EVERY (call/put, strike): what happened to OI since `ref`, with the spot-move effect removed from premium.
-    OI up + premium up = BUY · OI up + premium down = WRITE · OI down + premium up = SHORT_COVER · OI down + premium down = LONG_UNWIND
+    OI down + premium up = BUY · OI up + premium up = LONG_BUILD · OI up + premium down = WRITE · OI down + premium down = LONG_UNWIND
     -> {("C"|"P", strike): (kind, dOI_btc, excess_premium_pct)}   kind also: OI_UP, OI_DOWN, FLAT"""
     if not ref:
         return {}
@@ -869,9 +884,9 @@ def classify_oi(recs, spot, ref, now_dt):
         if abs(d_oi) < thr:
             kind = "FLAT"
         elif d_oi > 0:
-            kind = "BUY" if pct >= pth else "WRITE" if pct <= -pth else "OI_UP"
+            kind = "LONG_BUILD" if pct >= pth else "WRITE" if pct <= -pth else "OI_UP"
         else:
-            kind = "SHORT_COVER" if pct >= pth else "LONG_UNWIND" if pct <= -pth else "OI_DOWN"
+            kind = "BUY" if pct >= pth else "LONG_UNWIND" if pct <= -pth else "OI_DOWN"
         out[key] = (kind, d_oi, pct)
     return out
 
@@ -1009,21 +1024,21 @@ def option_text(an):
     else:
         tot_c = tot_p = 0.0
         for title, flow in (("Nearest expiry", n.get("flow") or {}), ("30 din", c.get("flow") or {})):
-            cs = sorted(((k, v[1]) for (t, k), v in flow.items() if t == "C" and v[0] == "BUY"), key=lambda kv: -kv[1])[:3]
-            ps = sorted(((k, v[1]) for (t, k), v in flow.items() if t == "P" and v[0] == "BUY"), key=lambda kv: -kv[1])[:3]
+            cs = sorted(((k, abs(v[1])) for (t, k), v in flow.items() if t == "C" and v[0] == "BUY"), key=lambda kv: -kv[1])[:3]
+            ps = sorted(((k, abs(v[1])) for (t, k), v in flow.items() if t == "P" and v[0] == "BUY"), key=lambda kv: -kv[1])[:3]
             if title == "30 din":
-                tot_c = sum(v[1] for (t, k), v in flow.items() if t == "C" and v[0] == "BUY")
-                tot_p = sum(v[1] for (t, k), v in flow.items() if t == "P" and v[0] == "BUY")
+                tot_c = sum(abs(v[1]) for (t, k), v in flow.items() if t == "C" and v[0] == "BUY")
+                tot_p = sum(abs(v[1]) for (t, k), v in flow.items() if t == "P" and v[0] == "BUY")
             lines.append("<b>%s</b>" % title)
-            lines.append("  📈 CALL buying: %s" % (", ".join("%s (+%s)" % (_kfmt(k), format(v, ",.0f")) for k, v in cs) or "koi saaf nahi"))
-            lines.append("  📉 PUT buying: %s" % (", ".join("%s (+%s)" % (_kfmt(k), format(v, ",.0f")) for k, v in ps) or "koi saaf nahi"))
+            lines.append("  📈 CALL buying: %s" % (", ".join("%s (OI -%s)" % (_kfmt(k), format(v, ",.0f")) for k, v in cs) or "koi saaf nahi"))
+            lines.append("  📉 PUT buying: %s" % (", ".join("%s (OI -%s)" % (_kfmt(k), format(v, ",.0f")) for k, v in ps) or "koi saaf nahi"))
         if tot_c > 1.25 * tot_p and tot_c > 0:
             lines.append("➡️ <b>Call buying zyada</b> (%s vs %s BTC): buyers ka jhukaav upar" % (format(tot_c, ",.0f"), format(tot_p, ",.0f")))
         elif tot_p > 1.25 * tot_c and tot_p > 0:
             lines.append("➡️ <b>Put buying zyada</b> (%s vs %s BTC): buyers ka jhukaav neeche" % (format(tot_p, ",.0f"), format(tot_c, ",.0f")))
         else:
             lines.append("➡️ Call aur put buying lagbhag barabar (%s vs %s BTC)" % (format(tot_c, ",.0f"), format(tot_p, ",.0f")))
-        lines.append("<i>Buying = OI badha aur premium spot-move se zyada badha. Andaaza hai, trade data nahi.</i>")
+        lines.append("<i>Buying = OI ghata aur premium badha (spot-move hataake). Andaaza hai, trade data nahi.</i>")
     fresh = []
     if an["fresh_dn"]:
         fresh.append("🟢 Puts: " + ", ".join("%s (+%s)" % (_kfmt(k), format(v, ",.0f")) for k, v in an["fresh_dn"]))
@@ -1036,9 +1051,9 @@ def option_text(an):
     return "\n".join(lines)
 
 
-REMARK = {"BUY": ("BUYING", True), "WRITE": ("WRITING", False), "SHORT_COVER": ("SHORT COVER", False),
+REMARK = {"BUY": ("BUYING", True), "LONG_BUILD": ("LONG BUILDUP", False), "WRITE": ("WRITING", False),
           "LONG_UNWIND": ("LONG UNWIND", False), "OI_UP": ("OI UP", False), "OI_DOWN": ("OI DOWN", False)}
-REMARK_COLOR = {"BUY_C": "#b00000", "BUY_P": "#00703c", "WRITE": "#c26a00", "SHORT_COVER": "#1f5fbf", "LONG_UNWIND": "#7a3fbf",
+REMARK_COLOR = {"BUY_C": "#b00000", "BUY_P": "#00703c", "WRITE": "#c26a00", "LONG_BUILD": "#1f5fbf", "LONG_UNWIND": "#7a3fbf",
                 "OI_UP": "#666666", "OI_DOWN": "#666666", "FLAT": "#9a9a9a"}
 
 
@@ -1062,12 +1077,13 @@ def _total_box(b, win, show_pain=False):
     if fa:
         def tot(t, kind):
             return sum(v[1] for (tt, k), v in fa.items() if tt == t and v[0] == kind)
-        cb, pb = tot("C", "BUY"), tot("P", "BUY")
+        sg = lambda sign, x: (sign + f(abs(x))) if abs(x) >= 0.5 else "0"
+        cb, pb = abs(tot("C", "BUY")), abs(tot("P", "BUY"))
         lines.append("%-14s%6s %6s" % ("Last ~%d min" % win, "CALL", "PUT"))
-        lines.append("%-14s%6s %6s" % ("BUYING", "+" + f(cb), "+" + f(pb)))
-        lines.append("%-14s%6s %6s" % ("WRITING", "+" + f(tot("C", "WRITE")), "+" + f(tot("P", "WRITE"))))
-        lines.append("%-14s%6s %6s" % ("SHORT COVER", f(abs(tot("C", "SHORT_COVER"))), f(abs(tot("P", "SHORT_COVER")))))
-        lines.append("%-14s%6s %6s" % ("LONG UNWIND", f(abs(tot("C", "LONG_UNWIND"))), f(abs(tot("P", "LONG_UNWIND")))))
+        lines.append("%-14s%6s %6s" % ("BUYING", sg("-", cb), sg("-", pb)))
+        lines.append("%-14s%6s %6s" % ("LONG BUILDUP", sg("+", tot("C", "LONG_BUILD")), sg("+", tot("P", "LONG_BUILD"))))
+        lines.append("%-14s%6s %6s" % ("WRITING", sg("+", tot("C", "WRITE")), sg("+", tot("P", "WRITE"))))
+        lines.append("%-14s%6s %6s" % ("LONG UNWIND", sg("-", tot("C", "LONG_UNWIND")), sg("-", tot("P", "LONG_UNWIND"))))
         if cb > 1.25 * pb and cb > 0:
             lines.append("Buyers lean: CALL (up)")
         elif pb > 1.25 * cb and pb > 0:
@@ -1113,6 +1129,8 @@ def render_chart(an):
                 if not fa:
                     break
                 kind, d_oi, _ = fa.get((t, k), ("FLAT", 0.0, 0.0))
+                if kind == "FLAT":
+                    continue                                   # calculated, but not drawn (keeps the image clean)
                 txt, col, bold = _remark(t, kind, d_oi)
                 ax.text(x, h + top * 0.012, txt, rotation=90, ha="center", va="bottom", fontsize=6.2,
                         fontweight="bold" if bold else "normal", color=col)
@@ -1132,8 +1150,8 @@ def render_chart(an):
                 family="monospace", zorder=10, multialignment="left",
                 bbox=dict(boxstyle="round,pad=0.45", facecolor="white", edgecolor="#777777", alpha=0.96))
     fig.suptitle("BTC Options · Delta India · %s" % ist_time(), fontsize=13, fontweight="bold")
-    fig.text(0.01, 0.005, "BUYING = OI up + premium up (spot effect removed)  |  WRITING = OI up + premium down  |  "
-             "SHORT COVER = OI down + premium up  |  LONG UNWIND = OI down + premium down  |  black outline = biggest walls",
+    fig.text(0.01, 0.005, "BUYING = OI down + premium up (spot effect removed)  |  LONG BUILDUP = OI up + premium up  |  "
+             "WRITING = OI up + premium down  |  LONG UNWIND = OI down + premium down  |  black outline = biggest walls",
              fontsize=8, color="#444444")
     fig.subplots_adjust(left=0.06, right=0.985, top=0.94, bottom=0.07, hspace=0.28)
     buf = io.BytesIO()
@@ -1168,8 +1186,8 @@ NEWS_FEEDS = [
     ("Cointelegraph", "https://cointelegraph.com/rss"),
 ]
 TOPIC_RE = re.compile(r"bitcoin|\bbtc\b|crypto|ethereum|stablecoin|\betfs?\b|microstrategy|binance|coinbase|tether|blockchain", re.I)
-STRONG_RE = re.compile(r"\bnsa\b|\bcisa\b|quantum|cryptograph|encryption|\bhack|exploit|stolen|breach|\bban(s|ned)?\b|crackdown|lawsuit"
-                       r"|\bsues?\b|liquidat|crash|plunge|plummet|bankrupt|insolven|\bhalt|emergency|sanction|seiz|collapse|depeg", re.I)
+STRONG_RE = re.compile(r"\bbreaking\b|just in|\bnsa\b|\bcisa\b|quantum|cryptograph|encryption|\bhack|exploit|stolen|breach"
+                       r"|\bban(s|ned)?\b|crackdown|lawsuit|\bsues?\b|bankrupt|insolven|\bhalt|emergency|sanction|seiz|collapse|depeg", re.I)
 WEAK_RE = re.compile(r"\bsec\b|cftc|\bfed\b|fomc|\bcpi\b|rate (hike|cut)|tariff|etf (approv|outflow|inflow|filing)|record|surge|soar"
                      r"|rally|slump|tumble|sell-?off|treasury|\bfbi\b|\bdoj\b", re.I)
 
@@ -1315,7 +1333,7 @@ class Monitor:
         self.hist = [p for p in self.hist if p[0] > now - 26 * 3600]
         mv = self.moves(now, px)
         fired = []
-        for label, secs, th, step in RULES:
+        for label, secs, th, step in (RULES if ALERT_PRICE_SPEED else []):
             if label not in mv:
                 continue
             move = mv[label][0]
@@ -1331,7 +1349,8 @@ class Monitor:
         if fired:
             self.send(self.price_message(px, mv, fired))
             self.save()
-        self.check_breach(px, now)
+        if ALERT_OPTION_BREACH:
+            self.check_breach(px, now)
 
     def check_breach(self, px, now):
         """Spot crossed the nearest big put wall (support) or call wall (resistance) from the option chain."""
@@ -1395,24 +1414,27 @@ class Monitor:
                     self.st["news_seen"].append(key)
                     if fresh_start:
                         continue                       # first run: remember, don't alert
-                    if ts and now - ts > 3 * 3600:
-                        continue                       # old
+                    max_age = env_float("NEWS_MAX_AGE_MIN", 20) * 60
+                    if not ts or now - ts > max_age or ts - now > 600:
+                        continue                       # no timestamp / older than max age / future-dated: not fresh
                     if not TOPIC_RE.search(title):
                         continue
                     strong = bool(STRONG_RE.search(title))
-                    if strong or (WEAK_RE.search(title) and re.search(r"bitcoin|\bbtc\b", title, re.I)):
-                        cand.append((strong, title, link, source or src))
+                    weak_ok = os.environ.get("NEWS_INCLUDE_WEAK", "false").lower() == "true"
+                    if strong or (weak_ok and WEAK_RE.search(title) and re.search(r"bitcoin|\bbtc\b", title, re.I)):
+                        cand.append((strong, title, link, source or src, ts))
             except Exception as e:
                 log("WARN news feed failed (%s): %s" % (src, str(e)[:60]))
         self.news_sent = [t for t in self.news_sent if now - t < 3600]
-        room = max(0, 15 - len(self.news_sent))
-        cand.sort(key=lambda c: not c[0])
-        cand = cand[:min(6, room)]
+        room = max(0, int(env_float("NEWS_MAX_PER_HOUR", 5)) - len(self.news_sent))
+        cand.sort(key=lambda c: -c[4])               # newest first
+        cand = cand[:min(4, room)]
         if cand:
             lines = ["📰 <b>BTC / crypto news</b>", ""]
-            for strong, title, link, source in cand:
-                lines.append("%s %s <i>(%s)</i>\n   <a href=\"%s\">open</a>" % (
-                    "🚨" if strong else "•", html.escape(title), html.escape(source), html.escape(link, quote=True)))
+            for strong, title, link, source, ts in cand:
+                lines.append("%s %s <i>(%s · %d min pehle)</i>\n   <a href=\"%s\">open</a>" % (
+                    "🚨" if strong else "•", html.escape(title), html.escape(source), max(0, int((now - ts) / 60)),
+                    html.escape(link, quote=True)))
             lines.append("\n🕐 %s" % ist_time())
             self.send("\n".join(lines))
             self.news_sent += [now] * len(cand)
@@ -1423,7 +1445,7 @@ class Monitor:
         val, cls = fetch_fng()
         old = self.fg
         self.fg = (val, cls)
-        if old and ((cls != old[1] and cls in ("Extreme Fear", "Extreme Greed")) or abs(val - old[0]) >= 15):
+        if ALERT_FEAR_GREED and old and ((cls != old[1] and cls in ("Extreme Fear", "Extreme Greed")) or abs(val - old[0]) >= 15):
             self.send("😨 <b>Fear &amp; Greed: %d (%s)</b>\nwas %d (%s)\n🕐 %s" % (val, cls, old[0], old[1], ist_time()))
 
     # ---- liquidations ----
@@ -1464,7 +1486,7 @@ class Monitor:
         self.opt = {"ts": now, "spot": spot, "sup": [k for k, _ in c["sup"]], "res": [k for k, _ in c["res"]]}
         dt_ = datetime.now(IST)
         slot = "%s-%02d" % (dt_.strftime("%Y-%m-%d"), dt_.hour // 2 * 2)       # full report every 2h (IST 00, 02, ... 22)
-        if force or slot != self.st.get("opt_slot"):
+        if ALERT_OPTION_CHAIN and (force or slot != self.st.get("opt_slot")):
             self.send_options(an)
             self.st["opt_slot"] = slot
             self.save()
@@ -1472,9 +1494,11 @@ class Monitor:
 
     def step(self, now):
         self.now = now
+        on = {"px": ALERT_PRICE_SPEED or ALERT_OPTION_BREACH, "news": ALERT_NEWS, "fg": ALERT_FEAR_GREED or ALERT_PRICE_SPEED,
+              "liq": ALERT_LIQUIDATION, "opt": ALERT_OPTION_CHAIN or ALERT_OPTION_BREACH}
         for name, every, fn in (("px", 30, self.tick_price), ("news", 180, self.tick_news),
                                 ("fg", 1800, self.tick_fg), ("liq", 120, self.tick_liq), ("opt", 600, self.tick_opt)):
-            if now >= self.due[name]:
+            if on[name] and now >= self.due[name]:
                 self.due[name] = now + every
                 try:
                     fn(now)
@@ -1538,6 +1562,8 @@ def monitor_thread(cfg, end_ts, stop):
 def cycle(cfg, labels, seen, lookback, allow_silent):
     """One scan. Returns True if data could be fetched."""
     token, chat = cfg["token"], cfg["chat"]
+    if not ALERT_WHALE_TRANSFERS:
+        return True
     try:
         whales = fetch_whales(int(cfg["min_btc"] * 1e8), lookback)
     except Exception as e:
@@ -1625,9 +1651,12 @@ def main():
     seen, had_state = load_seen()
     rs = load_rs()
     labels = load_labels()
+    sw = [(n[6:], v) for n, v in globals().items() if n.startswith("ALERT_")]
+    log("alerts ON: %s | OFF: %s" % (", ".join(n for n, v in sw if v) or "-", ", ".join(n for n, v in sw if not v) or "-"))
     end = time.time() + loop_min * 60
     stop_evt = threading.Event()
-    if loop_min > 0 and os.environ.get("MONITORS", "true").lower() != "false":
+    if loop_min > 0 and os.environ.get("MONITORS", "true").lower() != "false" and (
+            ALERT_PRICE_SPEED or ALERT_NEWS or ALERT_LIQUIDATION or ALERT_FEAR_GREED or ALERT_OPTION_CHAIN or ALERT_OPTION_BREACH):
         threading.Thread(target=monitor_thread, args=(cfg, end, stop_evt), daemon=True).start()
     log("start: min %s BTC, mode %s" % (format(cfg["min_btc"], ",.0f"),
         "loop %.0f min / poll %ss" % (loop_min, poll) if loop_min > 0 else "one-shot"))
