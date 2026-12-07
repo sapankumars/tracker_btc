@@ -33,7 +33,7 @@ import requests
 
 # ╔══════════════════════════ ALERT ON / OFF  (har alert ki ek line) ═══════════════════════════╗
 #   True = ON,  False = OFF.  Badalke commit karo, agle session se lagu ho jayega.
-ALERT_WHALE_TRANSFERS = True    # bade BTC whale transfer (MIN_BTC se upar) + labels + bullish/bearish
+ALERT_WHALE_TRANSFERS = false   # bade BTC whale transfer (MIN_BTC se upar) + labels + bullish/bearish
 ALERT_ETF_REPORT      = True    # roz ka ETF flow report (BlackRock IBIT wagairah)
 ALERT_ORDERFLOW       = True    # har 6 ghante order-flow report (Binance / Coinbase / Kraken buy-sell)
 ALERT_PRICE_SPEED     = True    # CRASH / PUMP alarm (10 min / 1 ghanta / 24 ghante)
@@ -1485,7 +1485,7 @@ class Monitor:
         c = an["comb"]
         self.opt = {"ts": now, "spot": spot, "sup": [k for k, _ in c["sup"]], "res": [k for k, _ in c["res"]]}
         dt_ = datetime.now(IST)
-        slot = "%s-%02d" % (dt_.strftime("%Y-%m-%d"), dt_.hour // 2 * 2)       # full report every 2h (IST 00, 02, ... 22)
+        slot = "%s-%02d" % (dt_.strftime("%Y-%m-%d"), dt_.hour)       # full report every 2h (IST 00, 02, ... 22)
         if ALERT_OPTION_CHAIN and (force or slot != self.st.get("opt_slot")):
             self.send_options(an)
             self.st["opt_slot"] = slot
