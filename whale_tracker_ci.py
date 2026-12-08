@@ -33,7 +33,7 @@ import requests
 
 # ╔══════════════════════════ ALERT ON / OFF  (har alert ki ek line) ═══════════════════════════╗
 #   True = ON,  False = OFF.  Badalke commit karo, agle session se lagu ho jayega.
-ALERT_WHALE_TRANSFERS = false   # bade BTC whale transfer (MIN_BTC se upar) + labels + bullish/bearish
+ALERT_WHALE_TRANSFERS = True    # bade BTC whale transfer (MIN_BTC se upar) + labels + bullish/bearish
 ALERT_ETF_REPORT      = True    # roz ka ETF flow report (BlackRock IBIT wagairah)
 ALERT_ORDERFLOW       = True    # har 6 ghante order-flow report (Binance / Coinbase / Kraken buy-sell)
 ALERT_PRICE_SPEED     = True    # CRASH / PUMP alarm (10 min / 1 ghanta / 24 ghante)
@@ -831,6 +831,16 @@ def _bs_delta(S, K, T, sigma, typ):
         return 0.5 if typ == "C" else -0.5
 
 
+def _bs_price(S, K, T, sigma, typ):
+    try:
+        d1 = (math.log(S / K) + 0.5 * sigma * sigma * T) / (sigma * math.sqrt(T))
+        d2 = d1 - sigma * math.sqrt(T)
+        N = lambda x: 0.5 * (1 + math.erf(x / math.sqrt(2)))
+        return S * N(d1) - K * N(d2) if typ == "C" else K * N(-d2) - S * N(-d1)
+    except Exception:
+        return None
+
+
 def _hist_add(recs, spot, ts):
     """Keep a snapshot (OI, premium, IV per contract) every ~20 min for the last 6h, to measure what changed in ~2h."""
     hist = _load_json(OPT_HIST_FILE, [])
@@ -856,12 +866,12 @@ def _pick_ref(ts):
 
 
 def classify_oi(recs, spot, ref, now_dt):
-    """Remark for EVERY (call/put, strike): what happened to OI since `ref`, with the spot-move effect removed from premium.
+    """Remark for EVERY (call/put, strike): what happened to OI since `ref`, and which way the option price moved.
     OI down + premium up = BUY · OI up + premium up = LONG_BUILD · OI up + premium down = WRITE · OI down + premium down = LONG_UNWIND
     -> {("C"|"P", strike): (kind, dOI_btc, excess_premium_pct)}   kind also: OI_UP, OI_DOWN, FLAT"""
     if not ref:
         return {}
-    dS = spot - ref["spot"]
+    mode = os.environ.get("OPT_PREMIUM_MODE", "raw").strip().lower()      # raw (default) | adjusted
     agg = {}
     for r in recs:
         old = ref["d"].get(r["sym"])
@@ -872,10 +882,13 @@ def classify_oi(recs, spot, ref, now_dt):
         w = max(abs(d_oi), 1e-9)
         a[0] += d_oi
         if r["px"] > 0 and old[1] > 0:
-            T = max((_exp_dt(r["expiry"]) - now_dt).total_seconds() / 86400, 0.02) / 365
-            sig = (r["iv"] or old[2] or 50) / 100
-            excess = (r["px"] - old[1]) - _bs_delta(spot, r["strike"], T, sig, r["type"]) * dS
-            a[1] += excess / old[1] * 100 * w
+            excess = r["px"] - old[1]                       # raw: simply how the option price moved (as on the chain)
+            if mode == "adjusted":                          # fair price at NEW spot/time with the OLD IV -> what is left is demand
+                T = max((_exp_dt(r["expiry"]) - now_dt).total_seconds() / 86400, 0.02) / 365
+                theo = _bs_price(spot, r["strike"], T, (old[2] or r["iv"] or 50) / 100, r["type"])
+                if theo is not None:
+                    excess = r["px"] - theo
+            a[1] += max(-300.0, min(300.0, excess / old[1] * 100)) * w
             a[2] += w
     thr, pth = env_float("OPT_MIN_OI_BTC", 2.0), env_float("OPT_MIN_PREMIUM_PCT", 3.0)
     out = {}
@@ -1038,7 +1051,7 @@ def option_text(an):
             lines.append("➡️ <b>Put buying zyada</b> (%s vs %s BTC): buyers ka jhukaav neeche" % (format(tot_p, ",.0f"), format(tot_c, ",.0f")))
         else:
             lines.append("➡️ Call aur put buying lagbhag barabar (%s vs %s BTC)" % (format(tot_c, ",.0f"), format(tot_p, ",.0f")))
-        lines.append("<i>Buying = OI ghata aur premium badha (spot-move hataake). Andaaza hai, trade data nahi.</i>")
+        lines.append("<i>Buying = OI ghata aur option ka price badha. Andaaza hai, trade data nahi.</i>")
     fresh = []
     if an["fresh_dn"]:
         fresh.append("🟢 Puts: " + ", ".join("%s (+%s)" % (_kfmt(k), format(v, ",.0f")) for k, v in an["fresh_dn"]))
@@ -1095,8 +1108,31 @@ def _total_box(b, win, show_pain=False):
     return "\n".join(lines)
 
 
+def _pick_strikes(b, sp, max_n=36):
+    """Strikes within +-12% of spot that carry real OI (+ walls and BUYING strikes), at most max_n."""
+    cand = [k for k in set(b["calls"]) | set(b["puts"]) if 0.88 * sp <= k <= 1.12 * sp]
+    tot = {k: b["calls"].get(k, 0) + b["puts"].get(k, 0) for k in cand}
+    mx = max(tot.values(), default=0)
+    forced = {k for k, _ in b["res"]} | {k for k, _ in b["sup"]} | \
+             {k for (t, k), v in (b.get("flow_all") or {}).items() if v[0] == "BUY" and k in tot}
+    keep = {k for k in cand if tot[k] >= 0.05 * mx} | (forced & set(cand))
+    if len(keep) > max_n:
+        rest = sorted((k for k in keep if k not in forced), key=lambda k: -tot[k])
+        keep = (forced & keep) | set(rest[:max(0, max_n - len(forced & keep))])
+    return sorted(keep)
+
+
+def _idx(ks, v):
+    if v <= ks[0]:
+        return 0.0
+    if v >= ks[-1]:
+        return float(len(ks) - 1)
+    j = max(i for i in range(len(ks)) if ks[i] <= v)
+    return j + (v - ks[j]) / (ks[j + 1] - ks[j])
+
+
 def render_chart(an):
-    """PNG bytes: a remark above EVERY OI column + a TOTAL box on the right of each panel. None if matplotlib is missing."""
+    """PNG bytes: remark above each column that has a real signal + TOTAL box inside the plot. None if matplotlib is missing."""
     try:
         import io
         import matplotlib
@@ -1106,43 +1142,45 @@ def render_chart(an):
         return None
     sp = an["spot"]
     win = an.get("flow_win") or 0
-    fig, axes = plt.subplots(2, 1, figsize=(14, 13), dpi=100)
+    mode = os.environ.get("OPT_PREMIUM_MODE", "raw").strip().lower()
+    fig, axes = plt.subplots(2, 1, figsize=(14, 12), dpi=100)
     for ax, b in zip(axes, [an["near"], an["comb"]]):
-        ks = sorted(k for k in set(b["calls"]) | set(b["puts"]) if 0.8 * sp <= k <= 1.2 * sp)
+        ks = _pick_strikes(b, sp)
         if not ks:
             ax.set_title(b["label"] + " (no data)")
             continue
-        diffs = [y - x for x, y in zip(ks, ks[1:]) if y > x]
-        step = min(diffs) if diffs else 1000.0
-        w = step * 0.4
+        w = 0.38
         res_k, sup_k = {k for k, _ in b["res"]}, {k for k, _ in b["sup"]}
+        xs = list(range(len(ks)))
         cvals = [b["calls"].get(k, 0) for k in ks]
         pvals = [b["puts"].get(k, 0) for k in ks]
-        ax.bar([k - w / 2 for k in ks], cvals, width=w, color="#e05555", label="Call OI",
+        ax.bar([x - w / 2 for x in xs], cvals, width=w, color="#e05555", label="Call OI",
                edgecolor=["black" if k in res_k else "none" for k in ks], linewidth=[1.6 if k in res_k else 0 for k in ks])
-        ax.bar([k + w / 2 for k in ks], pvals, width=w, color="#2fa36b", label="Put OI",
+        ax.bar([x + w / 2 for x in xs], pvals, width=w, color="#2fa36b", label="Put OI",
                edgecolor=["black" if k in sup_k else "none" for k in ks], linewidth=[1.6 if k in sup_k else 0 for k in ks])
         top = max(cvals + pvals + [1])
         fa = b.get("flow_all") or {}
-        for k in ks:                                           # remark above EVERY column
-            for t, x, h in (("C", k - w / 2, b["calls"].get(k, 0)), ("P", k + w / 2, b["puts"].get(k, 0))):
-                if not fa:
-                    break
+        n_rem = 0
+        for x, k in zip(xs, ks):                               # remark only where something real happened
+            for t, xx, h in (("C", x - w / 2, b["calls"].get(k, 0)), ("P", x + w / 2, b["puts"].get(k, 0))):
                 kind, d_oi, _ = fa.get((t, k), ("FLAT", 0.0, 0.0))
-                if kind == "FLAT":
-                    continue                                   # calculated, but not drawn (keeps the image clean)
+                if kind in ("FLAT", "OI_UP", "OI_DOWN"):         # calculated, but not drawn (keeps the image clean)
+                    continue
                 txt, col, bold = _remark(t, kind, d_oi)
-                ax.text(x, h + top * 0.012, txt, rotation=90, ha="center", va="bottom", fontsize=6.2,
+                ax.text(xx, h + top * 0.012, txt, rotation=90, ha="center", va="bottom", fontsize=7,
                         fontweight="bold" if bold else "normal", color=col)
-        ax.set_ylim(0, top * (2.1 if fa else 1.35))
-        ax.axvline(sp, color="black", ls="--", lw=1.3)
-        ax.annotate("Spot %s" % _kfmt(sp), xy=(sp, 1.0), xycoords=("data", "axes fraction"), xytext=(0, 3),
+                n_rem += 1
+        ax.set_ylim(0, top * (2.1 if n_rem else 1.35))
+        spx = _idx(ks, sp)
+        ax.axvline(spx, color="black", ls="--", lw=1.3)
+        ax.annotate("Spot %s" % _kfmt(sp), xy=(spx, 1.0), xycoords=("data", "axes fraction"), xytext=(0, 3),
                     textcoords="offset points", ha="center", va="bottom", fontsize=9, fontweight="bold")
-        if b["max_pain"] and b is an["near"]:
-            ax.axvline(b["max_pain"], color="#7a5cff", ls=":", lw=1.5)
+        if b["max_pain"] and b is an["near"] and ks[0] <= b["max_pain"] <= ks[-1]:
+            ax.axvline(_idx(ks, b["max_pain"]), color="#7a5cff", ls=":", lw=1.5)
+        ax.set_xlim(-0.8, len(ks) - 0.2)
         ax.set_title(b["label"], fontsize=11, fontweight="bold", loc="left")
         ax.set_ylabel("Open interest (BTC)")
-        ax.set_xticks(ks)
+        ax.set_xticks(xs)
         ax.set_xticklabels([_kfmt(k) for k in ks], rotation=60, fontsize=8)
         ax.legend(loc="upper left", fontsize=8)
         ax.grid(axis="y", alpha=0.25)
@@ -1150,10 +1188,11 @@ def render_chart(an):
                 family="monospace", zorder=10, multialignment="left",
                 bbox=dict(boxstyle="round,pad=0.45", facecolor="white", edgecolor="#777777", alpha=0.96))
     fig.suptitle("BTC Options · Delta India · %s" % ist_time(), fontsize=13, fontweight="bold")
-    fig.text(0.01, 0.005, "BUYING = OI down + premium up (spot effect removed)  |  LONG BUILDUP = OI up + premium up  |  "
-             "WRITING = OI up + premium down  |  LONG UNWIND = OI down + premium down  |  black outline = biggest walls",
+    note = " (spot + time effect removed)" if mode == "adjusted" else ""
+    fig.text(0.01, 0.005, "BUYING = OI down + premium up%s  |  LONG BUILDUP = OI up + premium up  |  WRITING = OI up + premium down  |  "
+             "LONG UNWIND = OI down + premium down  |  black outline = biggest walls  |  strikes with tiny OI are hidden" % note,
              fontsize=8, color="#444444")
-    fig.subplots_adjust(left=0.06, right=0.985, top=0.94, bottom=0.07, hspace=0.28)
+    fig.subplots_adjust(left=0.06, right=0.985, top=0.94, bottom=0.08, hspace=0.3)
     buf = io.BytesIO()
     fig.savefig(buf, format="png", bbox_inches="tight")
     plt.close(fig)
@@ -1485,7 +1524,7 @@ class Monitor:
         c = an["comb"]
         self.opt = {"ts": now, "spot": spot, "sup": [k for k, _ in c["sup"]], "res": [k for k, _ in c["res"]]}
         dt_ = datetime.now(IST)
-        slot = "%s-%02d" % (dt_.strftime("%Y-%m-%d"), dt_.hour)       # full report every 2h (IST 00, 02, ... 22)
+        slot = "%s-%02d" % (dt_.strftime("%Y-%m-%d"), dt_.hour)       # full report every 1h (IST 00, 01, ... 23)
         if ALERT_OPTION_CHAIN and (force or slot != self.st.get("opt_slot")):
             self.send_options(an)
             self.st["opt_slot"] = slot
