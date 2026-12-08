@@ -31,18 +31,22 @@ from pathlib import Path
 
 import requests
 
+true = TRUE = on = ON = True            # lowercase / OFF / off bhi chalega
+false = FALSE = off = OFF = False
 # ╔══════════════════════════ ALERT ON / OFF  (har alert ki ek line) ═══════════════════════════╗
 #   True = ON,  False = OFF.  Badalke commit karo, agle session se lagu ho jayega.
-ALERT_WHALE_TRANSFERS = True    # bade BTC whale transfer (MIN_BTC se upar) + labels + bullish/bearish
+ALERT_WHALE_TRANSFERS = False    # bade BTC whale transfer (MIN_BTC se upar) + labels + bullish/bearish
 ALERT_ETF_REPORT      = True    # roz ka ETF flow report (BlackRock IBIT wagairah)
-ALERT_ORDERFLOW       = True    # har 6 ghante order-flow report (Binance / Coinbase / Kraken buy-sell)
+ALERT_ORDERFLOW       = False    # har 6 ghante order-flow report (Binance / Coinbase / Kraken buy-sell)
 ALERT_PRICE_SPEED     = True    # CRASH / PUMP alarm (10 min / 1 ghanta / 24 ghante)
 ALERT_NEWS            = True    # fresh breaking news (sirf pichle 20 minute ki)
-ALERT_LIQUIDATION     = True    # liquidation wave (OKX)
-ALERT_FEAR_GREED      = True    # Fear & Greed extreme / bada badlaav
+ALERT_LIQUIDATION     = False    # liquidation wave (OKX)
+ALERT_FEAR_GREED      = False    # Fear & Greed extreme / bada badlaav
 ALERT_OPTION_CHAIN    = True    # option chain chart + summary har 2 ghante
 ALERT_OPTION_BREACH   = True    # option support / resistance toot-ne par turant alert
 # ╚═════════════════════════════════════════════════════════════════════════════════════════════╝
+for _n in [n for n in list(globals()) if n.startswith("ALERT_")]:      # "False", 0, off, no  ->  OFF
+    globals()[_n] = str(globals()[_n]).strip().lower() not in ("false", "0", "off", "no", "none", "")
 
 BASE = Path(__file__).parent
 STATE_DIR = Path(os.environ.get("STATE_DIR", BASE / "state"))
@@ -1524,7 +1528,7 @@ class Monitor:
         c = an["comb"]
         self.opt = {"ts": now, "spot": spot, "sup": [k for k, _ in c["sup"]], "res": [k for k, _ in c["res"]]}
         dt_ = datetime.now(IST)
-        slot = "%s-%02d" % (dt_.strftime("%Y-%m-%d"), dt_.hour)       # full report every 1h (IST 00, 01, ... 23)
+        slot = "%s-%02d" % (dt_.strftime("%Y-%m-%d"), dt_.hour // 2 * 2)       # full report every 2h (IST 00, 02, ... 22)
         if ALERT_OPTION_CHAIN and (force or slot != self.st.get("opt_slot")):
             self.send_options(an)
             self.st["opt_slot"] = slot
