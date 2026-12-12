@@ -35,13 +35,13 @@ true = TRUE = on = ON = True            # lowercase / OFF / off bhi chalega
 false = FALSE = off = OFF = False
 # ╔══════════════════════════ ALERT ON / OFF  (har alert ki ek line) ═══════════════════════════╗
 #   True = ON,  False = OFF.  Badalke commit karo, agle session se lagu ho jayega.
-ALERT_WHALE_TRANSFERS = True    # bade BTC whale transfer (MIN_BTC se upar) + labels + bullish/bearish
-ALERT_ETF_REPORT      = True    # roz ka ETF flow report (BlackRock IBIT wagairah)
-ALERT_ORDERFLOW       = True    # har 6 ghante order-flow report (Binance / Coinbase / Kraken buy-sell)
+ALERT_WHALE_TRANSFERS = False    # bade BTC whale transfer (MIN_BTC se upar) + labels + bullish/bearish
+ALERT_ETF_REPORT      = False    # roz ka ETF flow report (BlackRock IBIT wagairah)
+ALERT_ORDERFLOW       = False    # har 6 ghante order-flow report (Binance / Coinbase / Kraken buy-sell)
 ALERT_PRICE_SPEED     = True    # CRASH / PUMP alarm (10 min / 1 ghanta / 24 ghante)
 ALERT_NEWS            = True    # fresh breaking news (sirf pichle 20 minute ki)
-ALERT_LIQUIDATION     = True    # liquidation wave (OKX)
-ALERT_FEAR_GREED      = True    # Fear & Greed extreme / bada badlaav
+ALERT_LIQUIDATION     = False    # liquidation wave (OKX)
+ALERT_FEAR_GREED      = False    # Fear & Greed extreme / bada badlaav
 ALERT_OPTION_CHAIN    = True    # option chain chart + summary har 2 ghante
 ALERT_OPTION_BREACH   = True    # option support / resistance toot-ne par turant alert
 
@@ -849,11 +849,11 @@ def _bs_price(S, K, T, sigma, typ):
 
 
 def _hist_add(recs, spot, ts):
-    """Keep a snapshot (OI, premium, IV per contract) every ~20 min for the last 6h, to measure what changed in ~2h."""
+    """Keep a snapshot (OI, premium, IV per contract) every ~10 min for the last 3h, to measure what changed in the last ~30 min."""
     hist = _load_json(OPT_HIST_FILE, [])
-    if hist and ts - hist[-1]["ts"] < 1100:
+    if hist and ts - hist[-1]["ts"] < 550:
         return
-    hist = [h for h in hist if ts - h["ts"] < 6 * 3600]
+    hist = [h for h in hist if ts - h["ts"] < 3 * 3600]
     hist.append({"ts": ts, "spot": spot, "d": {r["sym"]: [round(r["oi"], 4), round(r["px"], 2), round(r["iv"], 2)] for r in recs}})
     try:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -863,13 +863,13 @@ def _hist_add(recs, spot, ts):
 
 
 def _pick_ref(ts):
-    """Snapshot ~2h old (>=100 min); else the oldest one that is at least 30 min old; else None."""
+    """Snapshot closest to OPT_FLOW_WINDOW_MIN (default 30) minutes ago; it must be at least 60% of that old."""
+    target = env_float("OPT_FLOW_WINDOW_MIN", 30) * 60
     hist = _load_json(OPT_HIST_FILE, [])
-    old = [h for h in hist if ts - h["ts"] >= 1800]
+    old = [h for h in hist if ts - h["ts"] >= target * 0.6]
     if not old:
         return None
-    two_h = [h for h in old if ts - h["ts"] >= 6000]
-    return two_h[-1] if two_h else old[0]
+    return min(old, key=lambda h: abs((ts - h["ts"]) - target))
 
 
 def classify_oi(recs, spot, ref, now_dt):
@@ -878,7 +878,7 @@ def classify_oi(recs, spot, ref, now_dt):
     -> {("C"|"P", strike): (kind, dOI_btc, excess_premium_pct)}   kind also: OI_UP, OI_DOWN, FLAT"""
     if not ref:
         return {}
-    mode = os.environ.get("OPT_PREMIUM_MODE", "raw").strip().lower()      # raw (default) | adjusted
+    mode = os.environ.get("OPT_PREMIUM_MODE", "adjusted").strip().lower()      # raw (default) | adjusted
     agg = {}
     for r in recs:
         old = ref["d"].get(r["sym"])
@@ -1017,7 +1017,7 @@ def _wall_line(items):
 
 
 def option_text(an):
-    sp, n, c = an["spot"], an["near"], an["comb"]
+    sp, n = an["spot"], an["near"]
     lines = ["🎯 <b>BTC Option Chain · Delta India</b>", "💵 Spot: <b>$%s</b>" % format(sp, ",.0f"), ""]
     for b in [n] + ([an["second"]] if an.get("second") else []):
         lines.append("━ <b>%s</b>" % b["label"])
@@ -1036,41 +1036,28 @@ def option_text(an):
             lines.append("↔️ Expected move ≈ ±$%s (±%.1f%%) → $%s – $%s"
                          % (format(b["move"], ",.0f"), b["move"] / sp * 100, format(sp - b["move"], ",.0f"), format(sp + b["move"], ",.0f")))
         lines.append("")
-    lines.append("━ <b>Swing view (30 days)</b>")
-    lines.append("🔴 Resistance: %s" % _wall_line(c["res"]))
-    lines.append("🟢 Support: %s" % _wall_line(c["sup"]))
-    if c["sup"]:
-        lines.append("⬇️ Last big put wall: <b>$%s</b> (isse neeche bada support nahi)" % _kfmt(min(k for k, _ in c["sup"])))
-    if c["res"]:
-        lines.append("⬆️ Last big call wall: <b>$%s</b>" % _kfmt(max(k for k, _ in c["res"])))
-    lines += ["", "🛒 <b>BUYING FLOW</b> " + ("(pichle ~%d min)" % an["flow_win"] if an.get("flow_win") else "")]
+    day = n["label"].split(" (")[0]
+    lines.append("🛒 <b>BUYING FLOW · aaj ki expiry (%s)</b>%s" % (day, (" · pichle ~%d min" % an["flow_win"]) if an.get("flow_win") else ""))
     if not an.get("flow_win"):
-        lines.append("Pehla snapshot hai, buying/writing ka data ~30 min baad dikhega.")
+        lines.append("Pehla snapshot hai, buying/writing ka data ~20 min baad dikhega.")
     else:
-        tot_c = tot_p = 0.0
-        for title, flow in (("Nearest expiry", n.get("flow") or {}), ("30 din", c.get("flow") or {})):
-            cs = sorted(((k, v[1]) for (t, k), v in flow.items() if t == "C" and v[0] == "BUY"), key=lambda kv: -abs(kv[1]))[:3]
-            ps = sorted(((k, v[1]) for (t, k), v in flow.items() if t == "P" and v[0] == "BUY"), key=lambda kv: -abs(kv[1]))[:3]
-            if title == "30 din":
-                tot_c = sum(abs(v[1]) for (t, k), v in flow.items() if t == "C" and v[0] == "BUY")
-                tot_p = sum(abs(v[1]) for (t, k), v in flow.items() if t == "P" and v[0] == "BUY")
-            lines.append("<b>%s</b>" % title)
-            lines.append("  📈 CALL buying: %s" % (", ".join("%s (OI %s)" % (_kfmt(k), format(v, "+,.0f")) for k, v in cs) or "koi saaf nahi"))
-            lines.append("  📉 PUT buying: %s" % (", ".join("%s (OI %s)" % (_kfmt(k), format(v, "+,.0f")) for k, v in ps) or "koi saaf nahi"))
-        if tot_c > 1.25 * tot_p and tot_c > 0:
+        flow = n.get("flow") or {}
+        cs = sorted(((k, v[1]) for (t, k), v in flow.items() if t == "C" and v[0] == "BUY"), key=lambda kv: -abs(kv[1]))[:3]
+        ps = sorted(((k, v[1]) for (t, k), v in flow.items() if t == "P" and v[0] == "BUY"), key=lambda kv: -abs(kv[1]))[:3]
+        tot_c = sum(abs(v[1]) for (t, k), v in flow.items() if t == "C" and v[0] == "BUY")
+        tot_p = sum(abs(v[1]) for (t, k), v in flow.items() if t == "P" and v[0] == "BUY")
+        lines.append("  📈 CALL buying: %s" % (", ".join("%s (OI %s)" % (_kfmt(k), format(v, "+,.0f")) for k, v in cs) or "koi saaf nahi"))
+        lines.append("  📉 PUT buying: %s" % (", ".join("%s (OI %s)" % (_kfmt(k), format(v, "+,.0f")) for k, v in ps) or "koi saaf nahi"))
+        lean = _lean(tot_c, tot_p)
+        if lean == "CALL":
             lines.append("➡️ <b>Call buying zyada</b> (%s vs %s BTC): buyers ka jhukaav upar" % (format(tot_c, ",.0f"), format(tot_p, ",.0f")))
-        elif tot_p > 1.25 * tot_c and tot_p > 0:
+        elif lean == "PUT":
             lines.append("➡️ <b>Put buying zyada</b> (%s vs %s BTC): buyers ka jhukaav neeche" % (format(tot_p, ",.0f"), format(tot_c, ",.0f")))
-        else:
+        elif lean == "BALANCED":
             lines.append("➡️ Call aur put buying lagbhag barabar (%s vs %s BTC)" % (format(tot_c, ",.0f"), format(tot_p, ",.0f")))
+        else:
+            lines.append("➡️ Koi saaf buying signal nahi (call %s vs put %s BTC, bahut chhota)" % (format(tot_c, ",.0f"), format(tot_p, ",.0f")))
         lines.append("<i>Buying = option ka price badha (OI badha = long buildup, OI ghata = short covering). Andaaza hai, trade data nahi.</i>")
-    fresh = []
-    if an["fresh_dn"]:
-        fresh.append("🟢 Puts: " + ", ".join("%s (+%s)" % (_kfmt(k), format(v, ",.0f")) for k, v in an["fresh_dn"]))
-    if an["fresh_up"]:
-        fresh.append("🔴 Calls: " + ", ".join("%s (+%s)" % (_kfmt(k), format(v, ",.0f")) for k, v in an["fresh_up"]))
-    if fresh:
-        lines += ["", "🆕 <b>Aaj naya OI (BTC)</b>"] + fresh
     lines += ["", "🕐 %s" % ist_time(),
               "<i>Levels = jahan bade positions hain (Delta India). Guarantee nahi, OI badalta rehta hai.</i>"]
     return "\n".join(lines)
@@ -1092,6 +1079,17 @@ def _remark(t, kind, d_oi):
     return "%s %s %s%s" % (side, name, sign, format(abs(d_oi), ",.0f")), col, bold
 
 
+def _lean(cb, pb):
+    """Direction of option BUYING; None when the sizes are too small to mean anything (OPT_MIN_LEAN_BTC)."""
+    if max(cb, pb) < env_float("OPT_MIN_LEAN_BTC", 10):
+        return None
+    if cb > 1.25 * pb:
+        return "CALL"
+    if pb > 1.25 * cb:
+        return "PUT"
+    return "BALANCED"
+
+
 def _total_box(b, win, show_pain=False):
     """Compact TOTAL table that sits INSIDE the plot (top-right corner)."""
     f = lambda x: format(x, ",.0f")
@@ -1110,12 +1108,8 @@ def _total_box(b, win, show_pain=False):
         lines.append("%-14s%6s %6s" % ("BUYING", sg("", cb), sg("", pb)))
         lines.append("%-14s%6s %6s" % ("WRITING", sg("+", tot("C", "WRITE")), sg("+", tot("P", "WRITE"))))
         lines.append("%-14s%6s %6s" % ("LONG UNWIND", sg("-", tot("C", "LONG_UNWIND")), sg("-", tot("P", "LONG_UNWIND"))))
-        if cb > 1.25 * pb and cb > 0:
-            lines.append("Buyers lean: CALL (up)")
-        elif pb > 1.25 * cb and pb > 0:
-            lines.append("Buyers lean: PUT (down)")
-        else:
-            lines.append("Buyers lean: balanced")
+        lines.append({"CALL": "Buyers lean: CALL (up)", "PUT": "Buyers lean: PUT (down)",
+                      "BALANCED": "Buyers lean: balanced"}.get(_lean(cb, pb), "Buyers lean: no clear signal"))
     else:
         lines.append("Remarks: ~30 min baad (pehla snapshot)")
     return "\n".join(lines)
@@ -1155,7 +1149,7 @@ def render_chart(an):
         return None
     sp = an["spot"]
     win = an.get("flow_win") or 0
-    mode = os.environ.get("OPT_PREMIUM_MODE", "raw").strip().lower()
+    mode = os.environ.get("OPT_PREMIUM_MODE", "adjusted").strip().lower()
     fig, axes = plt.subplots(2, 1, figsize=(14, 12), dpi=100)
     for ax, b in zip(axes, [an["near"], an["comb"]]):
         ks = _pick_strikes(b, sp)
@@ -1525,12 +1519,17 @@ class Monitor:
     # ---- option chain (Delta India) ----
     def send_options(self, an):
         png = render_chart(an)
+        n = an["near"]
+        box = "<pre>%s</pre>" % html.escape(_total_box(n, an.get("flow_win") or 0, True))     # same TOTAL table as in the image
+        head = "🎯 <b>BTC option chain · aaj ki expiry (%s)</b>\n" % n["label"].split(" (")[0]
         if png and self.cfg["token"] and self.cfg["chat"]:
-            ok, err = tg_photo(self.cfg["token"], self.cfg["chat"], png, "🎯 <b>BTC option chain · support / resistance</b>")
+            ok, err = tg_photo(self.cfg["token"], self.cfg["chat"], png, head + box)
             if not ok:
                 log("WARN option chart not sent: %s" % err)
+                self.send(head + box)
         elif not png:
             log("WARN matplotlib missing - option chart skipped (text only)")
+            self.send(head + box)
         self.send(option_text(an))
 
     def tick_opt(self, now, force=False):
